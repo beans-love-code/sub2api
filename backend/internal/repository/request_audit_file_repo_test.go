@@ -24,7 +24,7 @@ func TestRequestAuditFileRepositoryUpsertsByRelativePath(t *testing.T) {
 			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
 			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
 			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-			"openai/gpt/2026-08-14/req.json", sqlmock.AnyArg(), sqlmock.AnyArg(), createdAt,
+			"openai/gpt/2026-08-14/req.json", "storage-node-a", sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), createdAt,
 			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(9)))
@@ -32,7 +32,7 @@ func TestRequestAuditFileRepositoryUpsertsByRelativePath(t *testing.T) {
 	repo := NewRequestAuditFileRepository(db)
 	id, err := repo.Upsert(context.Background(), requestaudit.FileIndex{
 		RequestID: "req", SessionID: "session-1", SessionSource: "header:x-session-id",
-		FilePath: "openai/gpt/2026-08-14/req.json", CreatedAt: createdAt,
+		FilePath: "openai/gpt/2026-08-14/req.json", StorageNodeID: "storage-node-a", CreatedAt: createdAt,
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(9), id)
@@ -43,7 +43,7 @@ func TestRequestAuditFileRepositoryUpsertsBatchWithOneStatement(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	mock.ExpectExec(`(?s)INSERT INTO request_audit_files .*VALUES \(\$1,.*\$23\),\(\$24,.*\$46\).*ON CONFLICT \(file_path\) DO UPDATE SET`).
+	mock.ExpectExec(`(?s)INSERT INTO request_audit_files .*VALUES \(\$1,.*\$25\),\(\$26,.*\$50\).*ON CONFLICT \(storage_node_id, storage_volume_id, file_path\) DO UPDATE SET`).
 		WillReturnResult(sqlmock.NewResult(0, 2))
 	repo := NewRequestAuditFileRepository(db)
 	batcher, ok := repo.(interface {
@@ -93,17 +93,70 @@ func TestRequestAuditFileRepositoryUpsertBatchRejectsAnyUnsafePath(t *testing.T)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestDeduplicateRequestAuditFilesKeepsLastPathValue(t *testing.T) {
+func TestDeduplicateRequestAuditFilesKeepsLastNodeAndPathValue(t *testing.T) {
 	items := deduplicateRequestAuditFiles([]requestaudit.FileIndex{
-		{RequestID: "first", FilePath: "openai/gpt/duplicate.json"},
-		{RequestID: "other", FilePath: "openai/gpt/other.json"},
-		{RequestID: "last", FilePath: "openai/gpt/duplicate.json"},
+		{RequestID: "first", StorageNodeID: "node-a", FilePath: "openai/gpt/duplicate.json"},
+		{RequestID: "other", StorageNodeID: "node-a", FilePath: "openai/gpt/other.json"},
+		{RequestID: "same-path-other-node", StorageNodeID: "node-b", FilePath: "openai/gpt/duplicate.json"},
+		{RequestID: "last", StorageNodeID: "node-a", FilePath: "openai/gpt/duplicate.json"},
 	})
 
 	require.Equal(t, []requestaudit.FileIndex{
-		{RequestID: "other", FilePath: "openai/gpt/other.json"},
-		{RequestID: "last", FilePath: "openai/gpt/duplicate.json"},
+		{RequestID: "other", StorageNodeID: "node-a", FilePath: "openai/gpt/other.json"},
+		{RequestID: "same-path-other-node", StorageNodeID: "node-b", FilePath: "openai/gpt/duplicate.json"},
+		{RequestID: "last", StorageNodeID: "node-a", FilePath: "openai/gpt/duplicate.json"},
 	}, items)
+}
+
+func TestRequestAuditFileRepositoryGetsByStorageNodeAndPath(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	createdAt := time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC)
+	rows := sqlmock.NewRows(requestAuditFileColumns).
+		AddRow(int64(3), "req", "session", "header:x-session-id", int64(1), int64(2), nil, nil,
+			"openai", "/v1/responses", "gpt", "gpt", true, 200, true, "success", 2,
+			"openai/gpt/2026-08-14/req.json", "storage-node-a", "default", int64(100), "abc", createdAt, "node", "name", "127.0.0.1")
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT "+requestAuditFileColumnList+" FROM request_audit_files WHERE storage_node_id = $1 AND file_path = $2")).
+		WithArgs("storage-node-a", "openai/gpt/2026-08-14/req.json").WillReturnRows(rows)
+
+	repo := NewRequestAuditFileRepository(db)
+	lookup, ok := repo.(interface {
+		GetByStorageNodeAndPath(context.Context, string, string) (requestaudit.FileIndex, error)
+	})
+	require.True(t, ok)
+	item, err := lookup.GetByStorageNodeAndPath(context.Background(), "storage-node-a", "openai/gpt/2026-08-14/req.json")
+
+	require.NoError(t, err)
+	require.Equal(t, "storage-node-a", item.StorageNodeID)
+	require.Equal(t, "default", item.StorageVolumeID)
+	require.Equal(t, "openai/gpt/2026-08-14/req.json", item.FilePath)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestRequestAuditFileRepositoryGetsByStorageNodeVolumeAndPath(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	createdAt := time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC)
+	rows := sqlmock.NewRows(requestAuditFileColumns).
+		AddRow(int64(3), "req", "session", "header:x-session-id", int64(1), int64(2), nil, nil,
+			"openai", "/v1/responses", "gpt", "gpt", true, 200, true, "success", 2,
+			"openai/gpt/2026-08-14/req.json", "storage-node-a", "disk-two", int64(100), "abc", createdAt, "node", "name", "127.0.0.1")
+	query := regexp.QuoteMeta("SELECT " + requestAuditFileColumnList + " FROM request_audit_files WHERE storage_node_id = $1 AND storage_volume_id = $2 AND file_path = $3")
+	mock.ExpectQuery(query).WithArgs("storage-node-a", "disk-two", "openai/gpt/2026-08-14/req.json").WillReturnRows(rows)
+
+	repo := NewRequestAuditFileRepository(db)
+	lookup, ok := repo.(interface {
+		GetByStorageNodeVolumeAndPath(context.Context, string, string, string) (requestaudit.FileIndex, error)
+	})
+	require.True(t, ok)
+	item, err := lookup.GetByStorageNodeVolumeAndPath(context.Background(), "storage-node-a", "disk-two", "openai/gpt/2026-08-14/req.json")
+
+	require.NoError(t, err)
+	require.Equal(t, "storage-node-a", item.StorageNodeID)
+	require.Equal(t, "disk-two", item.StorageVolumeID)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestRequestAuditFileRepositoryRollsBackChunkedBatchFailure(t *testing.T) {
@@ -135,7 +188,7 @@ func TestRequestAuditFileRepositoryListsWithoutJoiningRootPath(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	rows := sqlmock.NewRows(requestAuditFileColumns).
-		AddRow(int64(3), "req", "session", "header:x-session-id", int64(1), int64(2), nil, nil, "openai", "/v1/responses", "gpt", "gpt", true, 200, true, "success", 2, "openai/gpt/2026-08-14/req.json", int64(100), "abc", time.Now(), "node", "name", "127.0.0.1")
+		AddRow(int64(3), "req", "session", "header:x-session-id", int64(1), int64(2), nil, nil, "openai", "/v1/responses", "gpt", "gpt", true, 200, true, "success", 2, "openai/gpt/2026-08-14/req.json", "storage-node-a", "default", int64(100), "abc", time.Now(), "node", "name", "127.0.0.1")
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT " + requestAuditFileColumnList + " FROM request_audit_files")).
 		WillReturnRows(rows)
 	mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM request_audit_files").
@@ -157,7 +210,7 @@ func TestRequestAuditFileRepositoryGetsByID(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	rows := sqlmock.NewRows(requestAuditFileColumns).
-		AddRow(int64(3), "req", "session", "body:session_id", int64(1), int64(2), nil, nil, "openai", "/v1/responses", "gpt", "gpt", true, 200, true, "success", 2, "openai/gpt/2026-08-14/req.json", int64(100), "abc", time.Now(), "node", "name", "127.0.0.1")
+		AddRow(int64(3), "req", "session", "body:session_id", int64(1), int64(2), nil, nil, "openai", "/v1/responses", "gpt", "gpt", true, 200, true, "success", 2, "openai/gpt/2026-08-14/req.json", "storage-node-a", "default", int64(100), "abc", time.Now(), "node", "name", "127.0.0.1")
 	mock.ExpectQuery("FROM request_audit_files WHERE id = \\$1").WithArgs(int64(3)).WillReturnRows(rows)
 
 	repo := NewRequestAuditFileRepository(db)

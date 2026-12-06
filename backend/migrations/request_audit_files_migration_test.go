@@ -66,3 +66,27 @@ func TestRequestAuditSessionSourceMigration(t *testing.T) {
 	require.Contains(t, sql, "alter table request_audit_files")
 	require.Contains(t, sql, "add column if not exists session_source varchar(64) not null default ''")
 }
+
+func TestRequestAuditStorageNodeMigration(t *testing.T) {
+	content, err := FS.ReadFile("254_request_audit_storage_node.sql")
+	require.NoError(t, err)
+
+	sql := strings.ToLower(strings.Join(strings.Fields(string(content)), " "))
+	require.Contains(t, sql, "add column if not exists storage_node_id varchar(191) not null default ''")
+	require.Contains(t, sql, "set storage_node_id = node_id")
+	require.Contains(t, sql, "where storage_node_id = ''")
+	require.Contains(t, sql, "drop constraint if exists request_audit_files_file_path_key")
+	require.Contains(t, sql, "unique index if not exists idx_request_audit_files_storage_node_path on request_audit_files (storage_node_id, file_path)")
+}
+
+func TestRequestAuditStorageVolumeMigration(t *testing.T) {
+	content, err := FS.ReadFile("255_request_audit_storage_volume.sql")
+	require.NoError(t, err)
+
+	sql := strings.ToLower(strings.Join(strings.Fields(string(content)), " "))
+	require.Contains(t, sql, "add column if not exists storage_volume_id varchar(191) not null default 'default'")
+	require.Contains(t, sql, "set storage_volume_id = 'default'")
+	require.Contains(t, sql, "drop index if exists idx_request_audit_files_storage_node_path")
+	require.Contains(t, sql, "unique index if not exists idx_request_audit_files_storage_node_volume_path")
+	require.Contains(t, sql, "on request_audit_files (storage_node_id, storage_volume_id, file_path)")
+}

@@ -42,6 +42,27 @@ func TestCleanupExpiredDeletesOnlyRecordsOutsideRetentionWindow(t *testing.T) {
 	require.Equal(t, manager.exportOwner, repo.filters[0].NodeID)
 }
 
+func TestCleanupExpiredUsesConfiguredNodeID(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	repo := &retentionRepository{}
+	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{
+		RootDir: root,
+		NodeID:  "audit-node-a",
+	}}, nil, repo)
+	item := createRetentionFile(t, root, 1, "expired.json", now.AddDate(0, 0, -31))
+	item.NodeID = "audit-node-a"
+	repo.items = []FileIndex{item}
+	_, err := manager.snapshotStore.Publish(RuntimeConfig{RetentionDays: 30})
+	require.NoError(t, err)
+
+	result, err := manager.CleanupExpired(context.Background(), now, 100)
+
+	require.NoError(t, err)
+	require.Equal(t, 1, result.DeletedIndexes)
+	require.Equal(t, "audit-node-a", repo.filters[0].NodeID)
+}
+
 func TestCleanupExpiredPreservesFilesWithActiveUploadLedger(t *testing.T) {
 	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
 	root := t.TempDir()

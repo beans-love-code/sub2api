@@ -13,7 +13,7 @@ import (
 var requestAuditFileColumns = []string{
 	"id", "request_id", "session_id", "session_source", "user_id", "api_key_id", "group_id", "account_id",
 	"protocol", "endpoint", "requested_model", "upstream_model", "is_stream", "status_code",
-	"complete", "completion_reason", "schema_version", "file_path", "file_size", "sha256",
+	"complete", "completion_reason", "schema_version", "file_path", "storage_node_id", "storage_volume_id", "file_size", "sha256",
 	"created_at", "node_id", "node_name", "node_ip",
 }
 
@@ -22,9 +22,9 @@ var requestAuditFileColumnList = strings.Join(requestAuditFileColumns, ", ")
 const requestAuditFileUpsertSQL = `INSERT INTO request_audit_files (
 	request_id, session_id, session_source, user_id, api_key_id, group_id, account_id, protocol, endpoint,
 	requested_model, upstream_model, is_stream, status_code, complete, completion_reason,
-	schema_version, file_path, file_size, sha256, created_at, node_id, node_name, node_ip)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
-	ON CONFLICT (file_path) DO UPDATE SET
+	schema_version, file_path, storage_node_id, storage_volume_id, file_size, sha256, created_at, node_id, node_name, node_ip)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+	ON CONFLICT (storage_node_id, storage_volume_id, file_path) DO UPDATE SET
 	request_id=EXCLUDED.request_id, session_id=EXCLUDED.session_id, session_source=EXCLUDED.session_source, user_id=EXCLUDED.user_id,
 	api_key_id=EXCLUDED.api_key_id, group_id=EXCLUDED.group_id, account_id=EXCLUDED.account_id,
 	protocol=EXCLUDED.protocol, endpoint=EXCLUDED.endpoint, requested_model=EXCLUDED.requested_model,
@@ -35,16 +35,16 @@ const requestAuditFileUpsertSQL = `INSERT INTO request_audit_files (
 	node_ip=EXCLUDED.node_ip RETURNING id`
 
 const (
-	requestAuditFileValueCount = 23
+	requestAuditFileValueCount = 25
 	postgresParameterLimit     = 65535
 )
 
 const requestAuditFileBatchInsertPrefix = `INSERT INTO request_audit_files (
 	request_id, session_id, session_source, user_id, api_key_id, group_id, account_id, protocol, endpoint,
 	requested_model, upstream_model, is_stream, status_code, complete, completion_reason,
-	schema_version, file_path, file_size, sha256, created_at, node_id, node_name, node_ip) VALUES `
+	schema_version, file_path, storage_node_id, storage_volume_id, file_size, sha256, created_at, node_id, node_name, node_ip) VALUES `
 
-const requestAuditFileConflictUpdateSQL = ` ON CONFLICT (file_path) DO UPDATE SET
+const requestAuditFileConflictUpdateSQL = ` ON CONFLICT (storage_node_id, storage_volume_id, file_path) DO UPDATE SET
 	request_id=EXCLUDED.request_id, session_id=EXCLUDED.session_id, session_source=EXCLUDED.session_source, user_id=EXCLUDED.user_id,
 	api_key_id=EXCLUDED.api_key_id, group_id=EXCLUDED.group_id, account_id=EXCLUDED.account_id,
 	protocol=EXCLUDED.protocol, endpoint=EXCLUDED.endpoint, requested_model=EXCLUDED.requested_model,
@@ -76,7 +76,7 @@ func (r *requestAuditFileRepository) Upsert(ctx context.Context, item requestaud
 		item.RequestID, item.SessionID, item.SessionSource, item.UserID, item.APIKeyID, item.GroupID, item.AccountID,
 		item.Protocol, item.Endpoint, item.RequestedModel, item.UpstreamModel, item.IsStream,
 		item.StatusCode, item.Complete, item.CompletionReason, item.SchemaVersion, item.FilePath,
-		item.FileSize, item.SHA256, item.CreatedAt, item.NodeID, item.NodeName, item.NodeIP,
+		item.StorageNodeID, item.StorageVolumeID, item.FileSize, item.SHA256, item.CreatedAt, item.NodeID, item.NodeName, item.NodeIP,
 	).Scan(&id)
 	return id, err
 }
@@ -115,13 +115,19 @@ func (r *requestAuditFileRepository) UpsertBatch(ctx context.Context, items []re
 }
 
 func deduplicateRequestAuditFiles(items []requestaudit.FileIndex) []requestaudit.FileIndex {
-	seen := make(map[string]struct{}, len(items))
+	type storagePath struct {
+		storageNodeID string
+		storageVolumeID string
+		filePath      string
+	}
+	seen := make(map[storagePath]struct{}, len(items))
 	result := make([]requestaudit.FileIndex, 0, len(items))
 	for index := len(items) - 1; index >= 0; index-- {
-		if _, exists := seen[items[index].FilePath]; exists {
+		key := storagePath{storageNodeID: items[index].StorageNodeID, storageVolumeID: items[index].StorageVolumeID, filePath: items[index].FilePath}
+		if _, exists := seen[key]; exists {
 			continue
 		}
-		seen[items[index].FilePath] = struct{}{}
+		seen[key] = struct{}{}
 		result = append(result, items[index])
 	}
 	for left, right := 0, len(result)-1; left < right; left, right = left+1, right-1 {
@@ -143,7 +149,7 @@ func requestAuditFileBatchUpsert(items []requestaudit.FileIndex) (string, []any)
 			item.RequestID, item.SessionID, item.SessionSource, item.UserID, item.APIKeyID, item.GroupID, item.AccountID,
 			item.Protocol, item.Endpoint, item.RequestedModel, item.UpstreamModel, item.IsStream,
 			item.StatusCode, item.Complete, item.CompletionReason, item.SchemaVersion, item.FilePath,
-			item.FileSize, item.SHA256, item.CreatedAt, item.NodeID, item.NodeName, item.NodeIP,
+			item.StorageNodeID, item.StorageVolumeID, item.FileSize, item.SHA256, item.CreatedAt, item.NodeID, item.NodeName, item.NodeIP,
 		)
 	}
 	return requestAuditFileBatchInsertPrefix + strings.Join(values, ",") + requestAuditFileConflictUpdateSQL, args
@@ -228,7 +234,49 @@ func (r *requestAuditFileRepository) GetByPath(ctx context.Context, path string)
 	if err := requestaudit.ValidateRelativeFilePath(path); err != nil {
 		return requestaudit.FileIndex{}, err
 	}
-	rows, err := r.db.QueryContext(ctx, "SELECT "+requestAuditFileColumnList+" FROM request_audit_files WHERE file_path = $1", path)
+	rows, err := r.db.QueryContext(ctx, "SELECT "+requestAuditFileColumnList+" FROM request_audit_files WHERE file_path = $1 ORDER BY id DESC LIMIT 1", path)
+	if err != nil {
+		return requestaudit.FileIndex{}, err
+	}
+	items, err := scanRequestAuditFiles(rows)
+	if err != nil {
+		return requestaudit.FileIndex{}, err
+	}
+	if len(items) == 0 {
+		return requestaudit.FileIndex{}, sql.ErrNoRows
+	}
+	return items[0], nil
+}
+
+func (r *requestAuditFileRepository) GetByStorageNodeAndPath(ctx context.Context, storageNodeID, path string) (requestaudit.FileIndex, error) {
+	if err := r.available(); err != nil {
+		return requestaudit.FileIndex{}, err
+	}
+	if err := requestaudit.ValidateRelativeFilePath(path); err != nil {
+		return requestaudit.FileIndex{}, err
+	}
+	rows, err := r.db.QueryContext(ctx, "SELECT "+requestAuditFileColumnList+" FROM request_audit_files WHERE storage_node_id = $1 AND file_path = $2", storageNodeID, path)
+	if err != nil {
+		return requestaudit.FileIndex{}, err
+	}
+	items, err := scanRequestAuditFiles(rows)
+	if err != nil {
+		return requestaudit.FileIndex{}, err
+	}
+	if len(items) == 0 {
+		return requestaudit.FileIndex{}, sql.ErrNoRows
+	}
+	return items[0], nil
+}
+
+func (r *requestAuditFileRepository) GetByStorageNodeVolumeAndPath(ctx context.Context, storageNodeID, storageVolumeID, path string) (requestaudit.FileIndex, error) {
+	if err := r.available(); err != nil {
+		return requestaudit.FileIndex{}, err
+	}
+	if err := requestaudit.ValidateRelativeFilePath(path); err != nil {
+		return requestaudit.FileIndex{}, err
+	}
+	rows, err := r.db.QueryContext(ctx, "SELECT "+requestAuditFileColumnList+" FROM request_audit_files WHERE storage_node_id = $1 AND storage_volume_id = $2 AND file_path = $3", storageNodeID, storageVolumeID, path)
 	if err != nil {
 		return requestaudit.FileIndex{}, err
 	}
@@ -537,7 +585,7 @@ func scanRequestAuditFiles(rows *sql.Rows) ([]requestaudit.FileIndex, error) {
 		if err := rows.Scan(&item.ID, &item.RequestID, &item.SessionID, &item.SessionSource, &item.UserID, &item.APIKeyID,
 			&groupID, &accountID, &item.Protocol, &item.Endpoint, &item.RequestedModel, &item.UpstreamModel,
 			&item.IsStream, &item.StatusCode, &item.Complete, &item.CompletionReason, &item.SchemaVersion,
-			&item.FilePath, &item.FileSize, &item.SHA256, &item.CreatedAt, &item.NodeID, &item.NodeName, &item.NodeIP); err != nil {
+			&item.FilePath, &item.StorageNodeID, &item.StorageVolumeID, &item.FileSize, &item.SHA256, &item.CreatedAt, &item.NodeID, &item.NodeName, &item.NodeIP); err != nil {
 			return nil, err
 		}
 		if groupID.Valid {

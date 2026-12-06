@@ -37,6 +37,8 @@ type FileIndex struct {
 	CompletionReason string    `json:"completion_reason"`
 	SchemaVersion    int       `json:"schema_version"`
 	FilePath         string    `json:"file_path"`
+	StorageNodeID    string    `json:"storage_node_id"`
+	StorageVolumeID  string    `json:"storage_volume_id,omitempty"`
 	FileSize         int64     `json:"file_size"`
 	SHA256           string    `json:"sha256"`
 	CreatedAt        time.Time `json:"created_at"`

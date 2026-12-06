@@ -72,6 +72,8 @@ type MetadataV2 struct {
 	NodeID             string    `json:"node_id,omitempty"`
 	NodeName           string    `json:"node_name,omitempty"`
 	NodeIP             string    `json:"node_ip,omitempty"`
+	StorageNodeID      string    `json:"storage_node_id,omitempty"`
+	StorageVolumeID    string    `json:"storage_volume_id,omitempty"`
 }
 
 type IdentityV2 struct {

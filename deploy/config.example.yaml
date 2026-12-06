@@ -664,6 +664,45 @@ request_audit:
   # Empty uses ${DATA_DIR}/request-audit, or data/request-audit when DATA_DIR is unset.
   # 留空时使用 ${DATA_DIR}/request-audit；未设置 DATA_DIR 时使用 data/request-audit。
   root_dir: ""
+  # Explicit local storage candidates. List each independent data disk here.
+  # Each mount_point must be an actual mounted filesystem and root_dir must be below it.
+  # 运维需显式列出每块独立数据盘；mount_point 必须是当前真实挂载点，root_dir 必须位于其下。
+  # An unavailable explicit volume is skipped. Automatic discovery can still use other mounted volumes, including /.
+  # 显式配置的磁盘未挂载时会跳过该卷；自动发现仍可使用其他已挂载卷，包括系统盘。
+  volumes: []
+  # Discover writable local filesystems at startup; newly mounted disks are used after restarting Sub2API.
+  # 启动时发现已挂载且可写的本地文件系统；新挂载磁盘需重启 Sub2API 后纳入分流。
+  auto_discover_volumes: true
+  # Example:
+  # volumes:
+  #   - id: primary
+  #     root_dir: /srv/sub2api/request-audit
+  #     mount_point: /srv
+  #   - id: nvme-2
+  #     root_dir: /mnt/nvme-2/request-audit
+  #     mount_point: /mnt/nvme-2
+  # Stable per-process identity; required when using overflow or receiver mode.
+  # 每个进程使用稳定且唯一的 ID；配置溢出目标或开启接收端时必填。
+  node_id: ""
+  # Send new audit records to the receiver when all configured local volumes reach this usage.
+  # 所有配置的本地数据卷都达到此使用率时，将新审计记录发送到接收节点。
+  disk_threshold_percent: 90
+  # Optional overflow destination. Public endpoints must use HTTPS. Use a private address after private networking is available.
+  # 可选溢出目标。公网地址必须使用 HTTPS；内网互通后可改为内网地址。
+  overflow_receiver_node_id: ""
+  overflow_receiver_url: ""
+  # At least 32 bytes. Set the same random secret as receiver_token on the destination node.
+  # 至少 32 字节；目标节点的 receiver_token 必须配置为相同的随机密钥。
+  overflow_receiver_token: ""
+  # Enable the authenticated internal API for incoming spools and stored-file operations.
+  # 启用经过认证的内部 API，用于接收审计 spool 及文件读写操作。
+  receiver_enabled: false
+  # At least 32 bytes; match the source nodes' overflow_receiver_token.
+  # 至少 32 字节；需与来源节点的 overflow_receiver_token 相同。
+  receiver_token: ""
+  # Empty reuses root_dir. A separate receiver root is dedicated to accepted overflow spools.
+  # 留空时复用 root_dir；单独设置的目录专用于接收溢出审计数据，不作为本机采集路由卷。
+  receiver_root_dir: ""
   # fail_open keeps serving requests after an audit failure; fail_closed rejects them.
   # fail_open 在审计失败时继续服务；fail_closed 会拒绝请求。
   failure_mode: "fail_open"

@@ -17,13 +17,13 @@ import (
 func baiduCleanupItemRows(now time.Time, auditFileID any, status service.BaiduNetdiskUploadItemStatus, cleanup service.BaiduNetdiskCleanupStatus) *sqlmock.Rows {
 	return sqlmock.NewRows([]string{
 		"id", "audit_file_id", "source_audit_file_id", "source_request_id", "model_group_id", "target_account_id",
-		"model_name", "remote_dir", "source_file_path", "source_file_size", "source_file_sha256", "source_created_at",
+		"model_name", "remote_dir", "source_file_path", "source_storage_node_id", "source_storage_volume_id", "source_file_size", "source_file_sha256", "source_created_at",
 		"routing_status", "routing_attempt_count", "routing_last_error", "routing_next_retry_at", "status",
 		"attempt_count", "last_error", "cleanup_status", "cleanup_attempt_count", "cleanup_last_error",
 		"cleanup_next_retry_at", "cleanup_lease_owner", "cleanup_lease_expires_at", "cleaned_at", "created_at", "updated_at",
 	}).AddRow(
 		int64(33), auditFileID, int64(101), "req-101", int64(8), int64(7),
-		"gpt-5", "gpt-5", "openai/gpt-5/2026-08-16/req-101.json", int64(4096), "source-sha", nil,
+		"gpt-5", "gpt-5", "openai/gpt-5/2026-08-16/req-101.json", "node-a", "volume-a", int64(4096), "source-sha", nil,
 		service.BaiduRoutingRouted, 0, "", nil, status,
 		2, "", cleanup, 1, "", nil, "worker-a", now.Add(time.Minute), nil, now.Add(-time.Hour), now,
 	)
@@ -35,9 +35,9 @@ func TestBaiduNetdiskUploadCompletionEnsureItemPersistsSourceSnapshot(t *testing
 	t.Cleanup(func() { _ = db.Close() })
 	adapter := &baiduUploadServiceAdapter{db: db}
 	now := time.Now().UTC()
-	insert := regexp.QuoteMeta("INSERT INTO request_audit_upload_items (audit_file_id,source_audit_file_id,source_request_id,source_file_path,source_file_size,source_file_sha256,model_name,model_group_id,target_account_id,remote_dir,status,cleanup_status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (audit_file_id) DO UPDATE SET source_audit_file_id=COALESCE(request_audit_upload_items.source_audit_file_id,EXCLUDED.source_audit_file_id),source_request_id=CASE WHEN request_audit_upload_items.source_request_id='' THEN EXCLUDED.source_request_id ELSE request_audit_upload_items.source_request_id END,source_file_path=CASE WHEN request_audit_upload_items.source_file_path='' THEN EXCLUDED.source_file_path ELSE request_audit_upload_items.source_file_path END,source_file_size=CASE WHEN request_audit_upload_items.source_file_size=0 THEN EXCLUDED.source_file_size ELSE request_audit_upload_items.source_file_size END,source_file_sha256=CASE WHEN request_audit_upload_items.source_file_sha256='' THEN EXCLUDED.source_file_sha256 ELSE request_audit_upload_items.source_file_sha256 END RETURNING id")
+	insert := regexp.QuoteMeta("INSERT INTO request_audit_upload_items (audit_file_id,source_audit_file_id,source_request_id,source_file_path,source_storage_node_id,source_storage_volume_id,source_file_size,source_file_sha256,model_name,model_group_id,target_account_id,remote_dir,status,cleanup_status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (audit_file_id) DO UPDATE SET source_audit_file_id=COALESCE(request_audit_upload_items.source_audit_file_id,EXCLUDED.source_audit_file_id),source_request_id=CASE WHEN request_audit_upload_items.source_request_id='' THEN EXCLUDED.source_request_id ELSE request_audit_upload_items.source_request_id END,source_file_path=CASE WHEN request_audit_upload_items.source_file_path='' THEN EXCLUDED.source_file_path ELSE request_audit_upload_items.source_file_path END,source_storage_node_id=CASE WHEN request_audit_upload_items.source_storage_node_id='' THEN EXCLUDED.source_storage_node_id ELSE request_audit_upload_items.source_storage_node_id END,source_storage_volume_id=CASE WHEN request_audit_upload_items.source_storage_volume_id='' THEN EXCLUDED.source_storage_volume_id ELSE request_audit_upload_items.source_storage_volume_id END,source_file_size=CASE WHEN request_audit_upload_items.source_file_size=0 THEN EXCLUDED.source_file_size ELSE request_audit_upload_items.source_file_size END,source_file_sha256=CASE WHEN request_audit_upload_items.source_file_sha256='' THEN EXCLUDED.source_file_sha256 ELSE request_audit_upload_items.source_file_sha256 END RETURNING id")
 	mock.ExpectQuery(insert).
-		WithArgs(int64(101), int64(101), "req-101", "openai/gpt-5/2026-08-16/req-101.json", int64(4096), "source-sha", "gpt-5", int64(8), int64(7), "gpt-5", service.BaiduUploadItemPending, service.BaiduCleanupWaiting).
+		WithArgs(int64(101), int64(101), "req-101", "openai/gpt-5/2026-08-16/req-101.json", "node-a", "volume-a", int64(4096), "source-sha", "gpt-5", int64(8), int64(7), "gpt-5", service.BaiduUploadItemPending, service.BaiduCleanupWaiting).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(33)))
 	mock.ExpectQuery("SELECT .*source_audit_file_id.* FROM request_audit_upload_items WHERE id=\\$1").
 		WithArgs(int64(33)).
@@ -45,7 +45,7 @@ func TestBaiduNetdiskUploadCompletionEnsureItemPersistsSourceSnapshot(t *testing
 
 	item, err := adapter.EnsureItem(context.Background(), service.BaiduNetdiskUploadItem{
 		AuditFileID: 101, SourceAuditFileID: 101, SourceRequestID: "req-101",
-		SourcePath: "openai/gpt-5/2026-08-16/req-101.json", SourceSize: 4096, SourceSHA256: "source-sha",
+		SourcePath: "openai/gpt-5/2026-08-16/req-101.json", SourceStorageNodeID: "node-a", SourceStorageVolumeID: "volume-a", SourceSize: 4096, SourceSHA256: "source-sha",
 		ModelName: "gpt-5", ModelGroupID: 8, AccountID: 7, RemoteDir: "gpt-5",
 		Status: service.BaiduUploadItemPending, CleanupStatus: service.BaiduCleanupWaiting,
 	})
@@ -54,6 +54,8 @@ func TestBaiduNetdiskUploadCompletionEnsureItemPersistsSourceSnapshot(t *testing
 	require.Zero(t, item.AuditFileID, "nullable live index must scan as zero")
 	require.Equal(t, int64(101), item.SourceAuditFileID)
 	require.Equal(t, "req-101", item.SourceRequestID)
+	require.Equal(t, "node-a", item.SourceStorageNodeID)
+	require.Equal(t, "volume-a", item.SourceStorageVolumeID)
 	require.Equal(t, int64(4096), item.SourceSize)
 	require.Equal(t, service.BaiduCleanupWaiting, item.CleanupStatus)
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -65,9 +67,9 @@ func TestBaiduNetdiskUploadCompletionEnsureItemBackfillsOnlyEmptySourceSnapshot(
 	t.Cleanup(func() { _ = db.Close() })
 	adapter := &baiduUploadServiceAdapter{db: db}
 	now := time.Now().UTC()
-	insert := regexp.QuoteMeta("INSERT INTO request_audit_upload_items (audit_file_id,source_audit_file_id,source_request_id,source_file_path,source_file_size,source_file_sha256,model_name,model_group_id,target_account_id,remote_dir,status,cleanup_status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (audit_file_id) DO UPDATE SET source_audit_file_id=COALESCE(request_audit_upload_items.source_audit_file_id,EXCLUDED.source_audit_file_id),source_request_id=CASE WHEN request_audit_upload_items.source_request_id='' THEN EXCLUDED.source_request_id ELSE request_audit_upload_items.source_request_id END,source_file_path=CASE WHEN request_audit_upload_items.source_file_path='' THEN EXCLUDED.source_file_path ELSE request_audit_upload_items.source_file_path END,source_file_size=CASE WHEN request_audit_upload_items.source_file_size=0 THEN EXCLUDED.source_file_size ELSE request_audit_upload_items.source_file_size END,source_file_sha256=CASE WHEN request_audit_upload_items.source_file_sha256='' THEN EXCLUDED.source_file_sha256 ELSE request_audit_upload_items.source_file_sha256 END RETURNING id")
+	insert := regexp.QuoteMeta("INSERT INTO request_audit_upload_items (audit_file_id,source_audit_file_id,source_request_id,source_file_path,source_storage_node_id,source_storage_volume_id,source_file_size,source_file_sha256,model_name,model_group_id,target_account_id,remote_dir,status,cleanup_status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (audit_file_id) DO UPDATE SET source_audit_file_id=COALESCE(request_audit_upload_items.source_audit_file_id,EXCLUDED.source_audit_file_id),source_request_id=CASE WHEN request_audit_upload_items.source_request_id='' THEN EXCLUDED.source_request_id ELSE request_audit_upload_items.source_request_id END,source_file_path=CASE WHEN request_audit_upload_items.source_file_path='' THEN EXCLUDED.source_file_path ELSE request_audit_upload_items.source_file_path END,source_storage_node_id=CASE WHEN request_audit_upload_items.source_storage_node_id='' THEN EXCLUDED.source_storage_node_id ELSE request_audit_upload_items.source_storage_node_id END,source_storage_volume_id=CASE WHEN request_audit_upload_items.source_storage_volume_id='' THEN EXCLUDED.source_storage_volume_id ELSE request_audit_upload_items.source_storage_volume_id END,source_file_size=CASE WHEN request_audit_upload_items.source_file_size=0 THEN EXCLUDED.source_file_size ELSE request_audit_upload_items.source_file_size END,source_file_sha256=CASE WHEN request_audit_upload_items.source_file_sha256='' THEN EXCLUDED.source_file_sha256 ELSE request_audit_upload_items.source_file_sha256 END RETURNING id")
 	mock.ExpectQuery(insert).
-		WithArgs(int64(101), int64(101), "req-101", "openai/gpt-5/2026-08-16/req-101.json", int64(4096), "source-sha", "gpt-5", int64(8), int64(7), "new-route", service.BaiduUploadItemPending, service.BaiduCleanupWaiting).
+		WithArgs(int64(101), int64(101), "req-101", "openai/gpt-5/2026-08-16/req-101.json", "", "", int64(4096), "source-sha", "gpt-5", int64(8), int64(7), "new-route", service.BaiduUploadItemPending, service.BaiduCleanupWaiting).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(33)))
 	mock.ExpectQuery("SELECT .*source_audit_file_id.* FROM request_audit_upload_items WHERE id=\\$1").
 		WithArgs(int64(33)).

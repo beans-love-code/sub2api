@@ -116,6 +116,16 @@ func registerRoutes(
 	redisClient *redis.Client,
 	requestAudit ...*requestaudit.Manager,
 ) {
+	// Remote request-audit spools are accepted only when the manager has an
+	// explicitly configured receiver. The receiver authenticates every request
+	// with its bearer token and is intentionally mounted outside the admin API
+	// groups so forwarding nodes do not need panel credentials.
+	if len(requestAudit) > 0 && requestAudit[0] != nil {
+		if receiver := requestAudit[0].AuditReceiver(); receiver != nil {
+			r.Any("/internal/request-audit/*path", gin.WrapH(receiver))
+		}
+	}
+
 	// 通用路由（健康检查、状态等）
 	routes.RegisterCommonRoutes(r)
 

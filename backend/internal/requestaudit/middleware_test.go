@@ -77,6 +77,75 @@ func TestRequestAuditMiddlewareFailClosedRejectsUnreadyManager(t *testing.T) {
 	require.False(t, called)
 }
 
+func TestRequestAuditMiddlewareUsesSelectedOverflowSpool(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	remote := &testRoutedSpool{}
+	localCalls := 0
+	remoteCalls := 0
+	var recorderMetadata MetadataV2
+	storageRouter := newStorageRouter(StorageRouterOptions{
+		RootDir:          t.TempDir(),
+		NodeID:           "load-a",
+		OverflowNodeID:   "overflow-store",
+		ThresholdPercent: 80,
+		Usage: func(string) (FilesystemUsage, error) {
+			return FilesystemUsage{UsedPercent: 95}, nil
+		},
+		LocalSpoolFactory: func(string, string) (recorderSpool, error) {
+			localCalls++
+			return &testRoutedSpool{}, nil
+		},
+		OverflowSpoolFactory: func(context.Context, string) (recorderSpool, error) {
+			remoteCalls++
+			return remote, nil
+		},
+	})
+	router := gin.New()
+	router.Use(NewMiddleware(MiddlewareOptions{
+		Enabled:       true,
+		StorageRouter: storageRouter,
+		Metadata:      func() MetadataV2 { return MetadataV2{NodeID: "load-a"} },
+		NewRecorder: func(options RecorderOptions) (*Recorder, error) {
+			recorderMetadata = options.Metadata
+			return NewRecorder(options)
+		},
+	}))
+	router.POST("/v1/chat/completions", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o"}`)))
+
+	require.Equal(t, http.StatusNoContent, response.Code)
+	require.Zero(t, localCalls)
+	require.Equal(t, 1, remoteCalls)
+	require.Equal(t, 1, remote.commits)
+	require.Equal(t, "load-a", recorderMetadata.NodeID)
+	require.Equal(t, "overflow-store", recorderMetadata.StorageNodeID)
+}
+
+func TestRequestAuditMiddlewarePersistsSelectedVolumeID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	root := t.TempDir()
+	var got MetadataV2
+	router := gin.New()
+	router.Use(NewMiddleware(MiddlewareOptions{
+		Enabled: true,
+		StorageRouter: newStorageRouter(StorageRouterOptions{
+			Volumes: []StorageVolume{{ID: "volume-b", RootDir: root}}, NodeID: "node-a", ThresholdPercent: 90,
+			Usage: func(string) (FilesystemUsage, error) { return FilesystemUsage{UsedPercent: 20}, nil },
+		}),
+		NewRecorder: func(options RecorderOptions) (*Recorder, error) {
+			got = options.Metadata
+			return NewRecorder(options)
+		},
+	}))
+	router.POST("/v1/responses", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	resp := httptest.NewRecorder()
+	router.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o"}`)))
+	require.Equal(t, http.StatusNoContent, resp.Code)
+	require.Equal(t, "volume-b", got.StorageVolumeID)
+}
+
 func TestRequestAuditMiddlewareFailClosedRejectsUnreadyManagerBeforeDisabledSnapshotBypass(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	called := false

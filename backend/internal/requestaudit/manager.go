@@ -88,11 +88,25 @@ type managerStopState struct {
 
 type Manager struct {
 	static              config.RequestAuditConfig
+	mountPointPresent   MountPointProbe
+	partitionProvider   requestAuditPartitionProvider
+	startupVolumes      []StorageVolume
+	startupPartitions   []requestAuditPartition
+	startupVolumesReady bool
 	runtimeStore        ConfigStore
 	indexWriter         IndexWriter
 	snapshotStore       *SnapshotStore
 	finalizer           *Finalizer
+	finalizers          map[string]*Finalizer
+	receiverFinalizer   *Finalizer
+	receiver            *AuditReceiver
+	storageRouter       *storageRouter
+	overflowStorage     *RemoteAuditStorage
+	storageInitErr      error
 	recovery            *Recovery
+	recoveries          map[string]*Recovery
+	volumeRoots         map[string]string
+	remoteDeleteMu      sync.Mutex
 	metrics             *Metrics
 	queue               chan auditQueueItem
 	queueMu             sync.Mutex
@@ -160,20 +174,247 @@ func NewManager(cfg *config.Config, runtimeStore ConfigStore, indexWriter IndexW
 		owner = "local"
 	}
 	addresses, _ := net.InterfaceAddrs()
-	return &Manager{
+	manager := &Manager{
 		static: static, runtimeStore: runtimeStore, indexWriter: indexWriter,
 		snapshotStore: NewSnapshotStore(static.Enabled), metrics: &Metrics{},
-		exportCancels:  make(map[int64]context.CancelFunc),
-		exportDone:     make(map[int64]chan struct{}),
-		queued:         make(map[string]struct{}),
-		inflight:       make(map[string]struct{}),
-		deferredSpools: make(map[string]struct{}),
-		rateWindow:     newProcessingRateWindow(30 * time.Second),
-		exportOwner:    uuid.NewString(),
-		nodeName:       owner,
-		nodeIP:         selectNodeIP(addresses),
-		syncDirectory:  syncDirectory,
+		exportCancels:     make(map[int64]context.CancelFunc),
+		exportDone:        make(map[int64]chan struct{}),
+		queued:            make(map[string]struct{}),
+		inflight:          make(map[string]struct{}),
+		deferredSpools:    make(map[string]struct{}),
+		rateWindow:        newProcessingRateWindow(30 * time.Second),
+		exportOwner:       uuid.NewString(),
+		nodeName:          owner,
+		nodeIP:            selectNodeIP(addresses),
+		syncDirectory:     syncDirectory,
+		mountPointPresent: requestAuditMountPointPresent,
+		partitionProvider: requestAuditMountedPartitions,
+		finalizers:        make(map[string]*Finalizer),
+		recoveries:        make(map[string]*Recovery),
+		volumeRoots:       make(map[string]string),
 	}
+	// Keep construction side-effect free. The storage clients are initialized
+	// during Start after the durable node identity has been loaded.
+	return manager
+}
+
+func (m *Manager) localStorageVolumes() []StorageVolume {
+	if m == nil {
+		return nil
+	}
+	if m.startupVolumesReady {
+		return append([]StorageVolume(nil), m.startupVolumes...)
+	}
+	return m.configuredStorageVolumes()
+}
+
+func (m *Manager) configuredStorageVolumes() []StorageVolume {
+	if m == nil {
+		return nil
+	}
+	if len(m.static.Volumes) == 0 {
+		return []StorageVolume{{ID: "default", RootDir: m.static.RootDir}}
+	}
+	volumes := make([]StorageVolume, 0, len(m.static.Volumes))
+	for _, volume := range m.static.Volumes {
+		id := strings.TrimSpace(volume.ID)
+		root := strings.TrimSpace(volume.RootDir)
+		if id == "" || root == "" {
+			continue
+		}
+		volumes = append(volumes, StorageVolume{ID: id, RootDir: root, MountPoint: strings.TrimSpace(volume.MountPoint)})
+	}
+	return volumes
+}
+
+func (m *Manager) initializeStartupVolumes() {
+	if m == nil || m.startupVolumesReady {
+		return
+	}
+	volumes := m.configuredStorageVolumes()
+	if m.static.AutoDiscoverVolumes && (m.static.Enabled || m.static.ReceiverEnabled) {
+		// Keep RootDir as a writable system-volume candidate alongside explicit
+		// data volumes. This also preserves the legacy "default" index root.
+		if len(m.static.Volumes) > 0 {
+			rootDir := strings.TrimSpace(m.static.RootDir)
+			rootPresent := false
+			for _, volume := range volumes {
+				if volume.ID == "default" || filepath.Clean(volume.RootDir) == filepath.Clean(rootDir) {
+					rootPresent = true
+					break
+				}
+			}
+			if !rootPresent && rootDir != "" {
+				volumes = append(volumes, StorageVolume{ID: "default", RootDir: rootDir})
+			}
+		}
+		provider := m.partitionProvider
+		if provider == nil {
+			provider = requestAuditMountedPartitions
+		}
+		partitions, err := provider()
+		if err != nil {
+			slog.Warn("request audit startup volume discovery failed; continuing with configured volumes", "error", err)
+		} else {
+			m.startupPartitions = append([]requestAuditPartition(nil), partitions...)
+			discoveryExisting := append([]StorageVolume(nil), volumes...)
+			if m.static.ReceiverEnabled && len(m.static.Volumes) == 0 {
+				receiverRoot := strings.TrimSpace(m.static.ReceiverRootDir)
+				if receiverRoot == "" {
+					receiverRoot = strings.TrimSpace(m.static.RootDir)
+				}
+				if receiverRoot != "" {
+					discoveryExisting = append(discoveryExisting, StorageVolume{RootDir: receiverRoot})
+				}
+			}
+			for _, volume := range discoverRequestAuditVolumes(partitions, discoveryExisting, m.mountPointPresent) {
+				volumes = appendStorageVolumeIfUnique(volumes, volume)
+			}
+		}
+	}
+	m.startupVolumes = append([]StorageVolume(nil), volumes...)
+	m.startupVolumesReady = true
+}
+
+func appendStorageVolumeIfUnique(volumes []StorageVolume, candidate StorageVolume) []StorageVolume {
+	id := strings.TrimSpace(candidate.ID)
+	root := filepath.Clean(strings.TrimSpace(candidate.RootDir))
+	if id == "" || root == "." || root == "" {
+		return volumes
+	}
+	for _, existing := range volumes {
+		if strings.TrimSpace(existing.ID) == id || filepath.Clean(strings.TrimSpace(existing.RootDir)) == root {
+			return volumes
+		}
+	}
+	candidate.ID = id
+	candidate.RootDir = root
+	return append(volumes, candidate)
+}
+
+func (m *Manager) availableStorageVolumes() []StorageVolume {
+	if m == nil {
+		return nil
+	}
+	volumes := m.localStorageVolumes()
+	available := make([]StorageVolume, 0, len(volumes))
+	probe := m.mountPointPresent
+	if probe == nil {
+		probe = requestAuditMountPointPresent
+	}
+	for _, volume := range volumes {
+		if volume.MountPoint != "" {
+			present, err := probe(volume.MountPoint)
+			if err != nil {
+				slog.Warn("request audit volume mount check failed", "volume_id", volume.ID, "mount_point", volume.MountPoint, "error", err)
+				continue
+			}
+			if !present {
+				slog.Warn("request audit volume mount is unavailable; skipping volume", "volume_id", volume.ID, "mount_point", volume.MountPoint)
+				continue
+			}
+			if !pathIsWithin(volume.MountPoint, volume.RootDir) {
+				slog.Warn("request audit volume root is outside its mount point; skipping volume", "volume_id", volume.ID, "root_dir", volume.RootDir, "mount_point", volume.MountPoint)
+				continue
+			}
+		}
+		available = append(available, volume)
+	}
+	return available
+}
+
+func (m *Manager) initializeStorage() error {
+	if m == nil {
+		return errors.New("request audit manager is unavailable")
+	}
+	if m.storageInitErr != nil {
+		return m.storageInitErr
+	}
+	nodeID := m.localStorageNodeID()
+	if nodeID == "" {
+		nodeID = "local"
+	}
+	m.storageRouter = nil
+	m.overflowStorage = nil
+	if strings.TrimSpace(m.static.OverflowReceiverURL) != "" || strings.TrimSpace(m.static.OverflowReceiverToken) != "" || strings.TrimSpace(m.static.OverflowReceiverNodeID) != "" {
+		storage, err := NewRemoteAuditStorage(m.static.OverflowReceiverURL, m.static.OverflowReceiverToken, nil)
+		if err != nil {
+			m.storageInitErr = err
+			return err
+		}
+		m.overflowStorage = storage
+	}
+	m.storageRouter = newStorageRouter(StorageRouterOptions{
+		RootDir: m.static.RootDir, Volumes: m.localStorageVolumes(), MountPointPresent: m.mountPointPresent, NodeID: nodeID,
+		OverflowNodeID:   m.static.OverflowReceiverNodeID,
+		ThresholdPercent: m.static.DiskThresholdPercent,
+		OverflowSpoolFactory: func(ctx context.Context, requestID string) (recorderSpool, error) {
+			return m.overflowStorage.OpenSpool(ctx, requestID)
+		},
+	})
+	return nil
+}
+
+func (m *Manager) initializeReceiver() error {
+	if m == nil || !m.static.ReceiverEnabled {
+		return nil
+	}
+	nodeID := m.localStorageNodeID()
+	volumes := m.availableStorageVolumes()
+	finalizers := m.finalizers
+	if len(m.static.Volumes) == 0 {
+		root := strings.TrimSpace(m.static.ReceiverRootDir)
+		if root == "" {
+			root = m.static.RootDir
+		}
+		absolute, err := filepath.Abs(root)
+		if err != nil {
+			return err
+		}
+		if err := spoolEnsurePrivateDir(absolute, filepath.Join(absolute, ".spool")); err != nil {
+			return err
+		}
+		volume := StorageVolume{ID: "receiver", RootDir: absolute}
+		configuredVolumes := volumes
+		volumes = []StorageVolume{volume}
+		m.volumeRoots[volume.ID] = absolute
+		options := m.finalizerOptions
+		options.RootDir = absolute
+		options.Repository = m.indexWriter
+		options.MaxRecordBytes = int(m.static.MaxRecordBytes)
+		m.receiverFinalizer = NewFinalizer(options)
+		finalizers = map[string]*Finalizer{volume.ID: m.receiverFinalizer}
+		for _, configured := range configuredVolumes {
+			configuredRoot, err := filepath.Abs(configured.RootDir)
+			if err != nil {
+				return err
+			}
+			if configured.ID == "default" && configuredRoot == absolute {
+				continue
+			}
+			receiverIdentity := requestAuditFilesystemIdentityForPath(absolute, m.startupPartitions)
+			configuredIdentity := requestAuditFilesystemIdentityForPath(configuredRoot, m.startupPartitions)
+			if receiverIdentity != "" && receiverIdentity == configuredIdentity {
+				continue
+			}
+			volumes = appendStorageVolumeIfUnique(volumes, configured)
+			if finalizer := m.finalizers[configured.ID]; finalizer != nil {
+				finalizers[configured.ID] = finalizer
+			}
+		}
+	}
+	if len(volumes) == 0 {
+		return errors.New("request audit receiver has no available local storage volumes")
+	}
+	receiverRouter := newStorageRouter(StorageRouterOptions{
+		Volumes: volumes, MountPointPresent: m.mountPointPresent, NodeID: nodeID,
+		ThresholdPercent: m.static.DiskThresholdPercent,
+	})
+	m.receiver = NewAuditReceiver(AuditReceiverOptions{
+		RootDir: m.static.ReceiverRootDir, NodeID: nodeID, Token: m.static.ReceiverToken,
+		MaxFrameBytes: m.static.MaxRecordBytes, Router: receiverRouter, Finalizers: finalizers,
+	})
+	return nil
 }
 
 func selectNodeIP(addresses []net.Addr) string {
@@ -223,16 +464,86 @@ func (m *Manager) Start(parent context.Context) error {
 	m.stopMu.Lock()
 	m.exportStopping = false
 	m.stopMu.Unlock()
-	root, err := filepath.Abs(m.static.RootDir)
-	if err != nil {
-		m.started.Store(false)
-		return err
-	}
-	if err := spoolEnsurePrivateDir(root, filepath.Join(root, ".spool")); err != nil {
-		m.started.Store(false)
-		return err
+	m.initializeStartupVolumes()
+	if len(m.static.Volumes) == 0 {
+		root, err := filepath.Abs(m.static.RootDir)
+		if err != nil {
+			m.started.Store(false)
+			return err
+		}
+		if err := spoolEnsurePrivateDir(root, filepath.Join(root, ".spool")); err != nil {
+			m.started.Store(false)
+			return err
+		}
 	}
 	if err := m.loadExportOwner(); err != nil {
+		m.started.Store(false)
+		return err
+	}
+	if err := m.initializeStorage(); err != nil {
+		m.started.Store(false)
+		return err
+	}
+	m.queue = make(chan auditQueueItem, m.static.QueueSize)
+	m.resetQueueReservations()
+	ctx := parent
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.ctx, m.cancel = context.WithCancel(ctx)
+	// Prepare one independent spool/finalized-file pipeline per volume. A
+	// request chooses a volume once when its recorder is created; the same root
+	// is then used by recovery, finalization, reads and deletes.
+	m.finalizers = make(map[string]*Finalizer)
+	m.recoveries = make(map[string]*Recovery)
+	m.volumeRoots = make(map[string]string)
+	for _, volume := range m.availableStorageVolumes() {
+		rootDir, absErr := filepath.Abs(volume.RootDir)
+		if absErr != nil {
+			m.started.Store(false)
+			return absErr
+		}
+		if err := spoolEnsurePrivateDir(rootDir, filepath.Join(rootDir, ".spool")); err != nil {
+			m.started.Store(false)
+			return err
+		}
+		m.volumeRoots[volume.ID] = rootDir
+		finalizerOptions := m.finalizerOptions
+		finalizerOptions.RootDir = rootDir
+		finalizerOptions.Repository = m.indexWriter
+		finalizerOptions.MaxRecordBytes = int(m.static.MaxRecordBytes)
+		m.finalizers[volume.ID] = NewFinalizer(finalizerOptions)
+		m.recoveries[volume.ID] = NewRecovery(RecoveryOptions{RootDir: rootDir, StaleOpenAfter: time.Duration(m.static.StaleOpenAfterSeconds) * time.Second})
+	}
+	if len(m.finalizers) == 0 && (m.overflowStorage == nil || m.static.OverflowReceiverNodeID == "") {
+		m.started.Store(false)
+		return errors.New("request audit has no local storage volumes and overflow storage is not configured")
+	}
+	for _, finalizer := range m.finalizers {
+		if err := finalizer.StartCoordinator(m.ctx, m.completeQueueItem); err != nil {
+			m.cancel()
+			for _, startedFinalizer := range m.finalizers {
+				_ = startedFinalizer.StopCoordinator(context.Background())
+			}
+			m.started.Store(false)
+			return err
+		}
+	}
+	for id, finalizer := range m.finalizers {
+		if m.finalizer == nil || id == "default" {
+			m.finalizer = finalizer
+		}
+	}
+	for id, recovery := range m.recoveries {
+		if m.recovery == nil || id == "default" {
+			m.recovery = recovery
+		}
+	}
+	if err := m.initializeReceiver(); err != nil {
+		m.cancel()
+		for _, startedFinalizer := range m.finalizers {
+			_ = startedFinalizer.StopCoordinator(context.Background())
+		}
 		m.started.Store(false)
 		return err
 	}
@@ -246,27 +557,22 @@ func (m *Manager) Start(parent context.Context) error {
 			runtimeReady = false
 		}
 	}
-	m.queue = make(chan auditQueueItem, m.static.QueueSize)
-	m.resetQueueReservations()
-	finalizerOptions := m.finalizerOptions
-	finalizerOptions.RootDir = m.static.RootDir
-	finalizerOptions.Repository = m.indexWriter
-	finalizerOptions.MaxRecordBytes = int(m.static.MaxRecordBytes)
-	m.finalizer = NewFinalizer(finalizerOptions)
-	m.recovery = NewRecovery(RecoveryOptions{RootDir: m.static.RootDir, StaleOpenAfter: time.Duration(m.static.StaleOpenAfterSeconds) * time.Second})
-	ctx := parent
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	m.ctx, m.cancel = context.WithCancel(ctx)
-	if err := m.finalizer.StartCoordinator(m.ctx, m.completeQueueItem); err != nil {
-		m.cancel()
-		m.started.Store(false)
-		return err
+	if m.receiver != nil {
+		if err := m.receiver.Recover(m.ctx); err != nil {
+			m.cancel()
+			for _, finalizer := range m.finalizers {
+				_ = finalizer.StopCoordinator(context.Background())
+			}
+			m.started.Store(false)
+			return err
+		}
 	}
 	m.infrastructureReady.Store(true)
 	m.ready.Store(runtimeReady)
 	if err := m.recoverTrash(m.ctx); err != nil {
+		m.setError(err)
+	}
+	if err := m.recoverRemoteDeleteJournals(m.ctx); err != nil {
 		m.setError(err)
 	}
 	if store, ok := m.indexWriter.(interface {
@@ -324,8 +630,26 @@ func (m *Manager) recoverQueuedExports(ctx context.Context) {
 // hostname is only used to seed the identity; container or process restarts
 // must not strand queued jobs merely because the hostname changed.
 func (m *Manager) loadExportOwner() error {
-	root, err := filepath.Abs(m.static.RootDir)
+	root := strings.TrimSpace(m.static.RootDir)
+	if len(m.static.Volumes) > 0 {
+		volumes := m.availableStorageVolumes()
+		if len(volumes) == 0 {
+			// A stable configured node ID can still identify an overflow-only
+			// instance. Never write the identity into RootDir here: in a
+			// multi-volume setup that path may be an unmounted disk's mountpoint.
+			if nodeID := strings.TrimSpace(m.static.NodeID); nodeID != "" {
+				m.exportOwner = nodeID
+				return nil
+			}
+			return errors.New("no request audit storage volumes are available")
+		}
+		root = volumes[0].RootDir
+	}
+	root, err := filepath.Abs(root)
 	if err != nil {
+		return err
+	}
+	if err := spoolEnsurePrivateDir(root, filepath.Join(root, ".spool")); err != nil {
 		return err
 	}
 	path := filepath.Join(root, ".node-id")
@@ -427,9 +751,9 @@ func (m *Manager) Stop(ctx context.Context) error {
 func (m *Manager) finishStop(state *managerStopState) {
 	m.workers.Wait()
 	var stopErr error
-	if m.finalizer != nil {
-		_ = m.finalizer.StopCoordinator(state.ctx)
-		stopErr = m.finalizer.StopCoordinator(context.Background())
+	for _, finalizer := range m.finalizers {
+		_ = finalizer.StopCoordinator(state.ctx)
+		stopErr = errors.Join(stopErr, finalizer.StopCoordinator(context.Background()))
 	}
 	m.exportWG.Wait()
 	m.exportOps.Wait()
@@ -444,6 +768,81 @@ func (m *Manager) finishStop(state *managerStopState) {
 	state.err = stopErr
 	close(state.done)
 	m.lifecycleMu.Unlock()
+}
+
+func (m *Manager) localVolumeForPath(path string) (string, string, bool) {
+	if m == nil {
+		return "", "", false
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", "", false
+	}
+	var selectedID, selectedRoot string
+	for id, root := range m.volumeRoots {
+		if absRoot, rootErr := filepath.Abs(root); rootErr == nil && (abs == absRoot || strings.HasPrefix(abs, absRoot+string(filepath.Separator))) && len(absRoot) > len(selectedRoot) {
+			selectedID, selectedRoot = id, absRoot
+		}
+	}
+	return selectedID, selectedRoot, selectedID != ""
+}
+
+func (m *Manager) volumeIDForIndex(index FileIndex) string {
+	id := strings.TrimSpace(index.StorageVolumeID)
+	if id == "" {
+		return "default"
+	}
+	return id
+}
+
+func (m *Manager) isLocalStorageNode(nodeID string) bool {
+	if m == nil {
+		return false
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return true
+	}
+	return nodeID == strings.TrimSpace(m.static.NodeID) || nodeID == strings.TrimSpace(m.exportOwner)
+}
+
+func (m *Manager) localStorageNodeID() string {
+	if m == nil {
+		return ""
+	}
+	if nodeID := strings.TrimSpace(m.static.NodeID); nodeID != "" {
+		return nodeID
+	}
+	return strings.TrimSpace(m.exportOwner)
+}
+
+func (m *Manager) safeFilePathForVolume(volumeID, relativePath string) (string, error) {
+	if err := ValidateRelativeFilePath(relativePath); err != nil {
+		return "", err
+	}
+	root, ok := m.volumeRoots[volumeID]
+	if !ok && (volumeID == "default" || volumeID == "") {
+		root, ok = m.static.RootDir, strings.TrimSpace(m.static.RootDir) != ""
+	}
+	if !ok {
+		return "", fmt.Errorf("request audit storage volume %q is unavailable", volumeID)
+	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	path, err := filepath.Abs(filepath.Join(root, filepath.FromSlash(relativePath)))
+	if err != nil || (path != root && !strings.HasPrefix(path, root+string(filepath.Separator))) {
+		return "", ErrUnsafeFilePath
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		rootResolved, rootErr := filepath.EvalSymlinks(root)
+		if rootErr != nil || (resolved != rootResolved && !strings.HasPrefix(resolved, rootResolved+string(filepath.Separator))) {
+			return "", ErrUnsafeFilePath
+		}
+	}
+	return path, nil
 }
 
 func (m *Manager) Snapshot() *Snapshot { return m.snapshotStore.Current() }
@@ -464,6 +863,39 @@ func (m *Manager) ReadFile(relativePath string) ([]byte, error) {
 		return nil, err
 	}
 	return os.ReadFile(path)
+}
+
+func (m *Manager) readVolumeFile(volumeID, relativePath string) ([]byte, error) {
+	path, err := m.safeFilePathForVolume(volumeID, relativePath)
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
+// AuditReceiver returns the private HTTP handler used by other Sub2API nodes
+// to stream overflow audit spools to this manager.
+func (m *Manager) AuditReceiver() *AuditReceiver {
+	if m == nil {
+		return nil
+	}
+	return m.receiver
+}
+
+// ReadIndexedFile reads an audit file from the storage node recorded in its
+// index. Older indexes without a storage node remain local for compatibility.
+func (m *Manager) ReadIndexedFile(ctx context.Context, index FileIndex) ([]byte, error) {
+	if m == nil {
+		return nil, errors.New("request audit manager is unavailable")
+	}
+	storageNodeID := strings.TrimSpace(index.StorageNodeID)
+	if m.isLocalStorageNode(storageNodeID) {
+		return m.readVolumeFile(m.volumeIDForIndex(index), index.FilePath)
+	}
+	if m.overflowStorage != nil && storageNodeID == strings.TrimSpace(m.static.OverflowReceiverNodeID) {
+		return m.overflowStorage.ReadFile(ctx, index.StorageVolumeID, index.FilePath)
+	}
+	return nil, fmt.Errorf("request audit storage node %q is unavailable", storageNodeID)
 }
 
 // RemoveFile deletes one finalized audit file. The returned boolean is false
@@ -487,6 +919,7 @@ func (m *Manager) RemoveFile(relativePath string) (bool, error) {
 
 type deletionManifest struct {
 	IndexID   int64  `json:"index_id"`
+	VolumeID  string `json:"volume_id,omitempty"`
 	FilePath  string `json:"file_path"`
 	TrashFile string `json:"trash_file"`
 }
@@ -497,7 +930,7 @@ type stagedDeleteFile struct {
 	manifest string
 }
 
-func (m *Manager) DeleteFiles(ctx context.Context, items []FileIndex) (DeleteResult, error) {
+func (m *Manager) deleteLocalFiles(ctx context.Context, items []FileIndex) (DeleteResult, error) {
 	result := DeleteResult{Warnings: make([]string, 0)}
 	if m == nil || m.indexWriter == nil {
 		return result, errors.New("request audit repository is unavailable")
@@ -505,9 +938,35 @@ func (m *Manager) DeleteFiles(ctx context.Context, items []FileIndex) (DeleteRes
 	if len(items) == 0 {
 		return result, nil
 	}
+	byVolume := make(map[string][]FileIndex)
+	for _, item := range items {
+		id := m.volumeIDForIndex(item)
+		byVolume[id] = append(byVolume[id], item)
+	}
+	for id, volumeItems := range byVolume {
+		part, err := m.deleteLocalVolumeFiles(ctx, id, volumeItems)
+		result.DeletedIndexes += part.DeletedIndexes
+		result.DeletedFiles += part.DeletedFiles
+		result.Warnings = append(result.Warnings, part.Warnings...)
+		if err != nil {
+			return result, err
+		}
+	}
+	return result, nil
+}
+
+func (m *Manager) deleteLocalVolumeFiles(ctx context.Context, volumeID string, items []FileIndex) (DeleteResult, error) {
+	result := DeleteResult{Warnings: make([]string, 0)}
 	m.maintenanceMu.Lock()
 	defer m.maintenanceMu.Unlock()
-	root, err := filepath.Abs(m.static.RootDir)
+	root, ok := m.volumeRoots[volumeID]
+	if !ok && volumeID == "default" {
+		root = m.static.RootDir
+	}
+	if !ok && volumeID != "default" {
+		return result, fmt.Errorf("request audit storage volume %q is unavailable", volumeID)
+	}
+	root, err := filepath.Abs(root)
 	if err != nil {
 		return result, err
 	}
@@ -540,7 +999,7 @@ func (m *Manager) DeleteFiles(ctx context.Context, items []FileIndex) (DeleteRes
 		if err := ctx.Err(); err != nil {
 			return result, errors.Join(err, rollback())
 		}
-		path, err := m.safeFilePath(item.FilePath)
+		path, err := m.safeFilePathForVolume(volumeID, item.FilePath)
 		if err != nil {
 			return result, errors.Join(err, rollback())
 		}
@@ -569,7 +1028,7 @@ func (m *Manager) DeleteFiles(ctx context.Context, items []FileIndex) (DeleteRes
 			return result, errors.Join(err, rollback())
 		}
 		manifestPath := trashPath + ".json"
-		manifest := deletionManifest{IndexID: item.ID, FilePath: filepath.ToSlash(item.FilePath), TrashFile: filepath.Base(trashPath)}
+		manifest := deletionManifest{IndexID: item.ID, VolumeID: volumeID, FilePath: filepath.ToSlash(item.FilePath), TrashFile: filepath.Base(trashPath)}
 		if err := writeAtomicJSON(manifestPath, manifest, m.syncDirectory); err != nil {
 			return result, errors.Join(err, rollback())
 		}
@@ -611,6 +1070,125 @@ func (m *Manager) DeleteFiles(ctx context.Context, items []FileIndex) (DeleteRes
 	return result, nil
 }
 
+func (m *Manager) remoteStorageForNode(nodeID string) *RemoteAuditStorage {
+	if m == nil || m.overflowStorage == nil {
+		return nil
+	}
+	if strings.TrimSpace(nodeID) == strings.TrimSpace(m.static.OverflowReceiverNodeID) {
+		return m.overflowStorage
+	}
+	return nil
+}
+
+// deleteRemoteFiles stages remote files before removing their indexes. The
+// receiver can restore the staged files if the index deletion fails.
+func (m *Manager) deleteRemoteFiles(ctx context.Context, items []FileIndex) (DeleteResult, error) {
+	result := DeleteResult{Warnings: make([]string, 0)}
+	if len(items) == 0 {
+		return result, nil
+	}
+	for start := 0; start < len(items); start += maxRemoteDeleteItems {
+		end := min(start+maxRemoteDeleteItems, len(items))
+		batchResult, err := m.deleteRemoteFileBatch(ctx, items[start:end])
+		result.DeletedIndexes += batchResult.DeletedIndexes
+		result.DeletedFiles += batchResult.DeletedFiles
+		result.Warnings = append(result.Warnings, batchResult.Warnings...)
+		if err != nil {
+			return result, err
+		}
+	}
+	return result, nil
+}
+
+func (m *Manager) deleteRemoteFileBatch(ctx context.Context, items []FileIndex) (DeleteResult, error) {
+	result := DeleteResult{Warnings: make([]string, 0)}
+	if len(items) == 0 {
+		return result, nil
+	}
+	if m == nil || m.indexWriter == nil {
+		return result, errors.New("request audit repository is unavailable")
+	}
+	nodeID := strings.TrimSpace(items[0].StorageNodeID)
+	storage := m.remoteStorageForNode(nodeID)
+	if storage == nil {
+		return result, fmt.Errorf("request audit storage node %q is unavailable", nodeID)
+	}
+	for _, item := range items {
+		if strings.TrimSpace(item.StorageNodeID) != nodeID {
+			return result, errors.New("remote request audit deletion contains multiple storage nodes")
+		}
+	}
+	operationID := uuid.NewString()
+	volumeIDs := make([]string, 0, len(items))
+	seenVolumes := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		volumeID := strings.TrimSpace(item.StorageVolumeID)
+		if volumeID == "" {
+			volumeID = "default"
+		}
+		if _, ok := seenVolumes[volumeID]; ok {
+			continue
+		}
+		seenVolumes[volumeID] = struct{}{}
+		volumeIDs = append(volumeIDs, volumeID)
+	}
+	journal := remoteDeleteJournal{
+		OperationID: operationID, StorageNodeID: nodeID, Intent: remoteDeleteIntentStage,
+		VolumeIDs: volumeIDs, Items: remoteDeleteItemsFromIndexes(items),
+	}
+	journalPath, err := m.saveRemoteDeleteJournal(journal)
+	if err != nil {
+		return result, fmt.Errorf("persist remote request audit delete operation: %w", err)
+	}
+	indexesDeleted, err := m.executeRemoteDeleteJournal(ctx, journalPath, &journal)
+	if err != nil {
+		if indexesDeleted {
+			result.DeletedIndexes = len(items)
+			result.Warnings = append(result.Warnings, "remote request audit cleanup remains pending")
+		}
+		return result, err
+	}
+	result.DeletedIndexes = len(items)
+	result.DeletedFiles = len(items)
+	return result, nil
+}
+
+func (m *Manager) DeleteFiles(ctx context.Context, items []FileIndex) (DeleteResult, error) {
+	if len(items) == 0 {
+		return DeleteResult{Warnings: []string{}}, nil
+	}
+	local := make([]FileIndex, 0, len(items))
+	remote := make(map[string][]FileIndex)
+	for _, item := range items {
+		nodeID := strings.TrimSpace(item.StorageNodeID)
+		if m.isLocalStorageNode(nodeID) {
+			local = append(local, item)
+			continue
+		}
+		remote[nodeID] = append(remote[nodeID], item)
+	}
+	result := DeleteResult{Warnings: make([]string, 0)}
+	if len(local) > 0 {
+		deleted, err := m.deleteLocalFiles(ctx, local)
+		result.DeletedIndexes += deleted.DeletedIndexes
+		result.DeletedFiles += deleted.DeletedFiles
+		result.Warnings = append(result.Warnings, deleted.Warnings...)
+		if err != nil {
+			return result, err
+		}
+	}
+	for nodeID, group := range remote {
+		deleted, err := m.deleteRemoteFiles(ctx, group)
+		result.DeletedIndexes += deleted.DeletedIndexes
+		result.DeletedFiles += deleted.DeletedFiles
+		result.Warnings = append(result.Warnings, deleted.Warnings...)
+		if err != nil {
+			return result, fmt.Errorf("delete request audit files on storage node %s: %w", nodeID, err)
+		}
+	}
+	return result, nil
+}
+
 // CleanupExpired removes finalized records owned by this node after their
 // configured retention window. Empty node IDs are deliberately excluded so
 // legacy or foreign-node indexes are never deleted automatically.
@@ -623,7 +1201,7 @@ func (m *Manager) CleanupExpired(ctx context.Context, now time.Time, batchSize i
 	if retentionDays <= 0 {
 		return result, nil
 	}
-	nodeID := strings.TrimSpace(m.exportOwner)
+	nodeID := m.localStorageNodeID()
 	if nodeID == "" {
 		return result, nil
 	}
@@ -713,7 +1291,7 @@ func (m *Manager) runRetentionCleanup(ctx context.Context, now time.Time, batchS
 	result, err := m.CleanupExpired(ctx, now, batchSize)
 	if retentionDays > 0 && (err != nil || result.DeletedIndexes > 0 || result.DeletedFiles > 0 || len(result.Warnings) > 0) {
 		observerErr := m.notifyRetentionCleanup(ctx, RetentionCleanupEvent{
-			OccurredAt: now.UTC(), NodeID: strings.TrimSpace(m.exportOwner), RetentionDays: retentionDays,
+			OccurredAt: now.UTC(), NodeID: m.localStorageNodeID(), RetentionDays: retentionDays,
 			DeletedIndexes: result.DeletedIndexes, DeletedFiles: result.DeletedFiles,
 			WarningCount: len(result.Warnings), Success: err == nil,
 		})
@@ -771,8 +1349,8 @@ func writeAtomicJSON(path string, value any, syncDir func(string) error) error {
 		syncDir = syncDirectory
 	}
 	if err := syncDir(dir); err != nil {
-		_ = os.Remove(path)
-		_ = syncDir(dir)
+		// Rename has already replaced the old file. Keep the new state visible
+		// so callers can retry the directory sync or recover from its intent.
 		return err
 	}
 	removeTemp = false
@@ -789,7 +1367,28 @@ func (m *Manager) recoverTrash(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
-	root, err := filepath.Abs(m.static.RootDir)
+	roots := m.volumeRoots
+	if len(roots) == 0 {
+		// Keep direct recovery calls and the single-root configuration usable
+		// before Start has populated volumeRoots. availableStorageVolumes keeps
+		// configured mount checks in force for multi-volume setups.
+		roots = make(map[string]string)
+		for _, volume := range m.availableStorageVolumes() {
+			roots[volume.ID] = volume.RootDir
+		}
+	}
+	for volumeID, root := range roots {
+		if err := m.recoverVolumeTrash(ctx, lookup, volumeID, root); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) recoverVolumeTrash(ctx context.Context, lookup interface {
+	GetByID(context.Context, int64) (FileIndex, error)
+}, volumeID, rootDir string) error {
+	root, err := filepath.Abs(rootDir)
 	if err != nil {
 		return err
 	}
@@ -815,7 +1414,14 @@ func (m *Manager) recoverTrash(ctx context.Context) error {
 			return fmt.Errorf("invalid request audit trash manifest %s", entry.Name())
 		}
 		trashPath := filepath.Join(trashDir, manifest.TrashFile)
-		original, err := m.safeFilePath(manifest.FilePath)
+		manifestVolumeID := strings.TrimSpace(manifest.VolumeID)
+		if manifestVolumeID == "" {
+			manifestVolumeID = "default"
+		}
+		if manifestVolumeID != volumeID {
+			continue
+		}
+		original, err := m.safeFilePathForVolume(volumeID, manifest.FilePath)
 		if err != nil {
 			return err
 		}
@@ -856,7 +1462,23 @@ func (m *Manager) ReindexLocal(ctx context.Context) (ReindexResult, error) {
 	if m == nil || m.indexWriter == nil {
 		return ReindexResult{}, errors.New("request audit repository is unavailable")
 	}
-	root, err := filepath.Abs(m.static.RootDir)
+	result := ReindexResult{}
+	for _, volume := range m.availableStorageVolumes() {
+		part, err := m.reindexVolume(ctx, volume.ID, volume.RootDir)
+		result.Scanned += part.Scanned
+		result.Indexed += part.Indexed
+		result.Skipped += part.Skipped
+		result.SkippedExisting += part.SkippedExisting
+		result.Mismatched += part.Mismatched
+		if err != nil {
+			return result, err
+		}
+	}
+	return result, nil
+}
+
+func (m *Manager) reindexVolume(ctx context.Context, volumeID, rootDir string) (ReindexResult, error) {
+	root, err := filepath.Abs(rootDir)
 	if err != nil {
 		return ReindexResult{}, err
 	}
@@ -918,7 +1540,44 @@ func (m *Manager) ReindexLocal(ctx context.Context) (ReindexResult, error) {
 		index.FileSize = int64(len(body))
 		digest := sha256.Sum256(body)
 		index.SHA256 = hex.EncodeToString(digest[:])
+		index.StorageNodeID = strings.TrimSpace(m.static.NodeID)
+		if index.StorageNodeID == "" {
+			index.StorageNodeID = strings.TrimSpace(m.exportOwner)
+		}
+		index.StorageVolumeID = volumeID
 		if lookup, ok := m.indexWriter.(interface {
+			GetByStorageNodeVolumeAndPath(context.Context, string, string, string) (FileIndex, error)
+		}); ok {
+			existing, lookupErr := lookup.GetByStorageNodeVolumeAndPath(ctx, index.StorageNodeID, volumeID, index.FilePath)
+			switch {
+			case lookupErr == nil && existing.FileSize == index.FileSize && strings.EqualFold(existing.SHA256, index.SHA256):
+				result.Skipped++
+				result.SkippedExisting++
+				return nil
+			case lookupErr == nil:
+				result.Skipped++
+				result.Mismatched++
+				return nil
+			case !errors.Is(lookupErr, sql.ErrNoRows):
+				return lookupErr
+			}
+		} else if lookup, ok := m.indexWriter.(interface {
+			GetByStorageNodeAndPath(context.Context, string, string) (FileIndex, error)
+		}); ok {
+			existing, lookupErr := lookup.GetByStorageNodeAndPath(ctx, index.StorageNodeID, index.FilePath)
+			switch {
+			case lookupErr == nil && existing.FileSize == index.FileSize && strings.EqualFold(existing.SHA256, index.SHA256):
+				result.Skipped++
+				result.SkippedExisting++
+				return nil
+			case lookupErr == nil:
+				result.Skipped++
+				result.Mismatched++
+				return nil
+			case !errors.Is(lookupErr, sql.ErrNoRows):
+				return lookupErr
+			}
+		} else if lookup, ok := m.indexWriter.(interface {
 			GetByPath(context.Context, string) (FileIndex, error)
 		}); ok {
 			existing, lookupErr := lookup.GetByPath(ctx, index.FilePath)
@@ -985,15 +1644,17 @@ func (m *Manager) DeleteIndexes(ctx context.Context, ids []int64) error {
 }
 
 func (m *Manager) MiddlewareOptions() MiddlewareOptions {
+	nodeID := m.localStorageNodeID()
 	return MiddlewareOptions{
 		Enabled: true, RootDir: m.static.RootDir, FailureMode: FailureMode(m.static.FailureMode),
 		MaxRecordBytes: m.static.MaxRecordBytes, Store: m.snapshotStore,
+		StorageRouter:   m.storageRouter,
 		OnRecorderStart: m.BeginRecorder, OnRecorderEnd: m.EndRecorder,
 		OnCommit:    m.enqueueCommitted,
 		OnTruncated: m.RecordTruncated,
 		Readiness:   m.AuditReady,
 		Metadata: func() MetadataV2 {
-			return MetadataV2{NodeID: m.exportOwner, NodeName: m.nodeName, NodeIP: m.nodeIP}
+			return MetadataV2{NodeID: nodeID, NodeName: m.nodeName, NodeIP: m.nodeIP}
 		},
 	}
 }
@@ -1245,11 +1906,16 @@ func (m *Manager) runWorker() {
 }
 
 func (m *Manager) processQueueItem(item auditQueueItem) {
-	if m.finalizer == nil {
+	volumeID, _, ok := m.localVolumeForPath(item.path)
+	finalizer := m.finalizers[volumeID]
+	if !ok && m.finalizer != nil {
+		finalizer = m.finalizer
+	}
+	if finalizer == nil {
 		m.releaseInflight(item.base)
 		return
 	}
-	prepared, err := m.finalizer.Prepare(m.ctx, item.path, false)
+	prepared, err := finalizer.Prepare(m.ctx, item.path, false)
 	if errors.Is(err, errSpoolOffloaded) {
 		m.releaseInflight(item.base)
 		return
@@ -1264,7 +1930,7 @@ func (m *Manager) processQueueItem(item auditQueueItem) {
 	}
 	// Once JSON is published, shutdown must hand the locked processing spool to
 	// the coordinator so Stop can drain it with its independent context.
-	if err := m.finalizer.Submit(context.Background(), item.base, prepared); err != nil {
+	if err := finalizer.Submit(context.Background(), item.base, prepared); err != nil {
 		m.completeQueueItem(item.base, err)
 	}
 }
@@ -1283,7 +1949,15 @@ func (m *Manager) completeQueueItem(base string, err error) {
 
 func (m *Manager) runScanner(ctx context.Context) {
 	defer m.workers.Done()
-	if err := m.recovery.ScanEach(ctx, func(path string) error {
+	scanAll := func(enqueue func(string) error) error {
+		for _, recovery := range m.recoveries {
+			if err := recovery.ScanEach(ctx, enqueue); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := scanAll(func(path string) error {
 		return m.enqueueRecoveredBlocking(ctx, path)
 	}); err != nil {
 		if ctx.Err() != nil {
@@ -1309,9 +1983,19 @@ func (m *Manager) runScanner(ctx context.Context) {
 			}
 		case <-ticker.C:
 			m.recoverQueuedExports(ctx)
-			if err := m.recovery.ScanEach(ctx, func(path string) error {
+			err := scanAll(func(path string) error {
 				return m.enqueueRecoveredPeriodic(ctx, path)
-			}); err != nil {
+			})
+			if err == nil {
+				err = m.recoverSeparateReceiverRoot(ctx)
+			}
+			if err == nil && m.receiver != nil {
+				err = m.receiver.RecoverDeleteOperations(ctx)
+			}
+			if err == nil {
+				err = m.recoverRemoteDeleteJournals(ctx)
+			}
+			if err != nil {
 				if ctx.Err() != nil {
 					return
 				}
@@ -1321,6 +2005,31 @@ func (m *Manager) runScanner(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (m *Manager) recoverSeparateReceiverRoot(ctx context.Context) error {
+	if m == nil || m.receiver == nil || m.receiverFinalizer == nil {
+		return nil
+	}
+	receiverRoot := strings.TrimSpace(m.static.ReceiverRootDir)
+	if receiverRoot == "" {
+		receiverRoot = m.static.RootDir
+	}
+	receiverRoot, err := filepath.Abs(receiverRoot)
+	if err != nil {
+		return err
+	}
+	for _, volume := range m.localStorageVolumes() {
+		localRoot, err := filepath.Abs(volume.RootDir)
+		if err != nil {
+			return err
+		}
+		if localRoot == receiverRoot {
+			// The regular local scanner already covers this root.
+			return nil
+		}
+	}
+	return m.receiver.Recover(ctx)
 }
 
 func (m *Manager) setError(err error) uint64 {

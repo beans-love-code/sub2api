@@ -253,6 +253,34 @@ func TestRequestAuditUploadPackagerPackBatchBuildsDeterministicZIP(t *testing.T)
 	require.Empty(t, batchTempEntries(t, filepath.Join(uploadRoot, "9")))
 }
 
+func TestRequestAuditUploadPackagerPackBatchReadsSourceNodeAndVolumeFromUploadItem(t *testing.T) {
+	packager, batch, payloads, _ := newBatchPackagerFixture(t)
+	for i := range batch.Items {
+		batch.Items[i].SourceStorageNodeID = "overflow-node"
+		batch.Items[i].SourceStorageVolumeID = fmt.Sprintf("volume-%d", i+1)
+		require.NoError(t, os.Remove(filepath.Join(packager.sourceRoot, filepath.FromSlash(batch.Items[i].SourcePath))))
+	}
+	var readIndexes []requestaudit.FileIndex
+	packager.SetIndexedFileReader(func(_ context.Context, index requestaudit.FileIndex) ([]byte, error) {
+		readIndexes = append(readIndexes, index)
+		payload, ok := payloads[index.ID]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return []byte(payload), nil
+	})
+
+	_, _, err := packager.PackBatch(context.Background(), batch)
+
+	require.NoError(t, err)
+	require.Len(t, readIndexes, len(batch.Items))
+	for i, index := range readIndexes {
+		require.Equal(t, batch.Items[i].SourceAuditFileID, index.ID)
+		require.Equal(t, "overflow-node", index.StorageNodeID)
+		require.Equal(t, fmt.Sprintf("volume-%d", i+1), index.StorageVolumeID)
+	}
+}
+
 func TestRequestAuditUploadPackagerPackBatchReusesAndRebuildsArtifact(t *testing.T) {
 	packager, batch, _, _ := newBatchPackagerFixture(t)
 

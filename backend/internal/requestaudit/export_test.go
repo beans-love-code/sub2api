@@ -202,6 +202,31 @@ func TestAuditExportUsesIDCursorAndCreatesManifestWithSHA256(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestAuditExportReadsRecordThroughStorageAwareReader(t *testing.T) {
+	root := t.TempDir()
+	relative := "openai/remote.json"
+	body := []byte(`{"schema_version":2,"request_id":"remote"}`)
+	repo := &exportTestRepository{items: []FileIndex{{ID: 1, RequestID: "remote", FilePath: relative, StorageNodeID: "remote-node"}}}
+	called := false
+	service := NewExportService(ExportOptions{
+		RootDir:    root,
+		Repository: repo,
+		Store:      NewMemoryExportStore(),
+		ReadFile: func(ctx context.Context, index FileIndex) ([]byte, error) {
+			called = true
+			require.Equal(t, "remote-node", index.StorageNodeID)
+			return body, nil
+		},
+	})
+	job, err := service.Create(context.Background(), FileFilter{}, 1024)
+	require.NoError(t, err)
+	require.NoError(t, service.RunOnce(context.Background(), job.ID))
+	require.True(t, called)
+	got, err := service.Get(context.Background(), job.ID)
+	require.NoError(t, err)
+	require.Equal(t, ExportStatusCompleted, got.Status)
+}
+
 func TestAuditExportDoesNotCompleteWhenDirectorySyncFails(t *testing.T) {
 	root := t.TempDir()
 	body := []byte(`{"schema_version":2,"request_id":"sync-failure"}`)

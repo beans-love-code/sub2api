@@ -1136,7 +1136,8 @@ func indexFromRecord(record RecordV2) FileIndex {
 		RequestedModel: record.Route.RequestedModel, UpstreamModel: record.Route.UpstreamModel,
 		IsStream: record.Route.IsStream, StatusCode: record.Runtime.StatusCode, Complete: record.Runtime.Complete,
 		CompletionReason: record.Runtime.CompletionReason, SchemaVersion: record.SchemaVersion,
-		CreatedAt: record.CreatedAt, NodeID: record.NodeID, NodeName: record.NodeName, NodeIP: record.NodeIP,
+		CreatedAt: record.CreatedAt, StorageNodeID: record.StorageNodeID, StorageVolumeID: record.StorageVolumeID,
+		NodeID: record.NodeID, NodeName: record.NodeName, NodeIP: record.NodeIP,
 	}
 	if record.Identity.GroupID != 0 {
 		value := record.Identity.GroupID

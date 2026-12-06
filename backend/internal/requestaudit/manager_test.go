@@ -75,6 +75,99 @@ func TestAuditManagerRecoversReadyAndProcessingSpoolsOnStart(t *testing.T) {
 	}
 }
 
+func TestAuditManagerRetriesReceiverSpoolsAfterRepositoryFailure(t *testing.T) {
+	root := t.TempDir()
+	receiverRoot := t.TempDir()
+	repository := &retryingReceiverRepository{failed: make(chan struct{}, 1), upserted: make(chan FileIndex, 1)}
+	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{
+		Enabled: true, RootDir: root, ReceiverEnabled: true, ReceiverRootDir: receiverRoot,
+		ReceiverToken: "receiver-token-with-enough-entropy-for-tests", WorkerCount: 1, QueueSize: 4,
+		MaxRecordBytes: 1 << 20, ScanIntervalSeconds: 1,
+	}}, nil, repository)
+	require.NoError(t, manager.Start(context.Background()))
+	t.Cleanup(func() { require.NoError(t, manager.Stop(context.Background())) })
+
+	readyPath := createFinalizerTestSpool(t, receiverRoot, "receiver-retry-after-db-failure")
+	select {
+	case <-repository.failed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("receiver spool was not attempted")
+	}
+
+	var index FileIndex
+	select {
+	case index = <-repository.upserted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("receiver spool was not retried after repository recovery")
+	}
+	require.Equal(t, "receiver-retry-after-db-failure", index.RequestID)
+	require.NoFileExists(t, readyPath)
+	require.NoFileExists(t, strings.TrimSuffix(readyPath, filepath.Ext(readyPath))+".failed")
+}
+
+func TestAuditManagerRetriesReceiverDeleteRestore(t *testing.T) {
+	root := t.TempDir()
+	receiverRoot := t.TempDir()
+	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{
+		Enabled: true, RootDir: root, ReceiverEnabled: true, ReceiverRootDir: receiverRoot,
+		ReceiverToken: "receiver-token-with-enough-entropy-for-tests", WorkerCount: 1, QueueSize: 4,
+		MaxRecordBytes: 1 << 20, ScanIntervalSeconds: 1,
+	}}, nil, &memoryFileRepository{})
+	require.NoError(t, manager.Start(context.Background()))
+	t.Cleanup(func() { require.NoError(t, manager.Stop(context.Background())) })
+
+	operationID := uuid.NewString()
+	original := filepath.Join(receiverRoot, "audit.body")
+	require.NoError(t, os.WriteFile(original, []byte("audit body"), 0o640))
+	require.NoError(t, manager.receiver.stageDeleteOperation("receiver", operationID, []string{"audit.body"}))
+	require.NoError(t, os.WriteFile(original, []byte("restore conflict"), 0o640))
+	require.Error(t, manager.receiver.restoreDeleteOperation("receiver", operationID))
+	require.NoError(t, os.Remove(original))
+
+	deadline := time.After(4 * time.Second)
+	opDir := filepath.Join(receiverRoot, ".trash", "remote-"+operationID)
+	for {
+		body, err := os.ReadFile(original)
+		_, opDirErr := os.Stat(opDir)
+		if err == nil && string(body) == "audit body" && errors.Is(opDirErr, os.ErrNotExist) {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatal("receiver did not retry the requested delete restore")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+type retryingReceiverRepository struct {
+	attempts atomic.Int32
+	failed   chan struct{}
+	upserted chan FileIndex
+}
+
+func (r *retryingReceiverRepository) Upsert(_ context.Context, index FileIndex) (int64, error) {
+	return r.upsert(index)
+}
+
+func (r *retryingReceiverRepository) UpsertBatch(_ context.Context, indexes []FileIndex) error {
+	for _, index := range indexes {
+		if _, err := r.upsert(index); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *retryingReceiverRepository) upsert(index FileIndex) (int64, error) {
+	if r.attempts.Add(1) == 1 {
+		r.failed <- struct{}{}
+		return 0, errors.New("temporary database outage")
+	}
+	r.upserted <- index
+	return int64(r.attempts.Load()), nil
+}
+
 type managerRecoveryRepository struct {
 	upserted chan FileIndex
 }
@@ -792,6 +885,134 @@ func TestAuditManagerStartsWhenStaticSwitchIsDisabled(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestAuditManagerDiscoversStartupVolumesOnceForBothRouters(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "request-audit")
+	explicitMount := newAuditTestMount(t)
+	mountPoint := newAuditTestMount(t)
+	providerCalls := 0
+	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{
+		Enabled: true, RootDir: root, AutoDiscoverVolumes: true,
+		Volumes:         []config.RequestAuditVolumeConfig{{ID: "explicit", RootDir: filepath.Join(explicitMount, "audit"), MountPoint: explicitMount}},
+		ReceiverEnabled: true, ReceiverToken: "receiver-token-with-enough-entropy-for-tests",
+		WorkerCount: 1, QueueSize: 4, MaxRecordBytes: 1 << 20,
+	}}, nil, &memoryFileRepository{})
+	manager.partitionProvider = func() ([]requestAuditPartition, error) {
+		providerCalls++
+		return []requestAuditPartition{{
+			device: "/dev/test-audit", mountPoint: mountPoint, filesystem: "ext4", identity: "startup-test-fs", options: []string{"rw"},
+		}}, nil
+	}
+	manager.mountPointPresent = func(path string) (bool, error) { return path == mountPoint || path == explicitMount, nil }
+
+	require.NoError(t, manager.Start(context.Background()))
+	t.Cleanup(func() { require.NoError(t, manager.Stop(context.Background())) })
+
+	volumes := manager.localStorageVolumes()
+	require.Len(t, volumes, 3)
+	require.Equal(t, 1, providerCalls)
+	var discovered StorageVolume
+	for _, volume := range volumes {
+		if volume.MountPoint == mountPoint {
+			discovered = volume
+		}
+	}
+	require.NotEmpty(t, discovered.ID)
+	require.Contains(t, volumes, StorageVolume{ID: "default", RootDir: root})
+	require.Contains(t, volumes, StorageVolume{ID: "explicit", RootDir: filepath.Join(explicitMount, "audit"), MountPoint: explicitMount})
+	require.Contains(t, manager.volumeRoots, discovered.ID)
+	require.Contains(t, manager.finalizers, discovered.ID)
+	require.Contains(t, manager.recoveries, discovered.ID)
+	require.Contains(t, manager.storageRouter.volumes, discovered)
+	require.Contains(t, manager.receiver.storageRouter.volumes, discovered)
+	require.NotNil(t, manager.receiver.finalizers[discovered.ID])
+	_, ok := manager.receiver.volumeRoots[discovered.ID]
+	require.True(t, ok)
+
+	_ = manager.localStorageVolumes()
+	require.Equal(t, 1, providerCalls, "volume discovery must not rescan after startup")
+}
+
+func TestAuditManagerSkipsVolumeDiscoveryWhenDisabled(t *testing.T) {
+	root := t.TempDir()
+	mountPoint := newAuditTestMount(t)
+	providerCalls := 0
+	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{
+		Enabled: true, RootDir: root, AutoDiscoverVolumes: false,
+		Volumes:     []config.RequestAuditVolumeConfig{{ID: "explicit", RootDir: filepath.Join(mountPoint, "audit"), MountPoint: mountPoint}},
+		WorkerCount: 1, QueueSize: 4, MaxRecordBytes: 1 << 20,
+	}}, nil, &memoryFileRepository{})
+	manager.partitionProvider = func() ([]requestAuditPartition, error) {
+		providerCalls++
+		return nil, nil
+	}
+	manager.mountPointPresent = func(path string) (bool, error) { return path == mountPoint, nil }
+
+	require.NoError(t, manager.Start(context.Background()))
+	t.Cleanup(func() { require.NoError(t, manager.Stop(context.Background())) })
+
+	require.Zero(t, providerCalls)
+	require.Equal(t, []StorageVolume{{ID: "explicit", RootDir: filepath.Join(mountPoint, "audit"), MountPoint: mountPoint}}, manager.localStorageVolumes())
+	require.Equal(t, []StorageVolume{{ID: "explicit", RootDir: filepath.Join(mountPoint, "audit"), MountPoint: mountPoint}}, manager.storageRouter.volumes)
+}
+
+func TestAuditManagerDoesNotDuplicateReceiverRootFilesystem(t *testing.T) {
+	mountPoint := newAuditTestMount(t)
+	root := filepath.Join(mountPoint, "local-audit")
+	receiverRoot := filepath.Join(mountPoint, "receiver-audit")
+	providerCalls := 0
+	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{
+		Enabled: true, RootDir: root, ReceiverRootDir: receiverRoot, ReceiverEnabled: true,
+		ReceiverToken: "receiver-token-with-enough-entropy-for-tests", AutoDiscoverVolumes: true,
+		WorkerCount: 1, QueueSize: 4, MaxRecordBytes: 1 << 20,
+	}}, nil, &memoryFileRepository{})
+	manager.partitionProvider = func() ([]requestAuditPartition, error) {
+		providerCalls++
+		return []requestAuditPartition{{
+			device: "/dev/test-shared", mountPoint: mountPoint, filesystem: "ext4", identity: "shared-fs", options: []string{"rw"},
+		}}, nil
+	}
+	manager.mountPointPresent = func(path string) (bool, error) { return path == mountPoint, nil }
+
+	require.NoError(t, manager.Start(context.Background()))
+	t.Cleanup(func() { require.NoError(t, manager.Stop(context.Background())) })
+
+	require.Equal(t, 1, providerCalls)
+	require.Equal(t, []StorageVolume{{ID: "default", RootDir: root}}, manager.localStorageVolumes())
+	require.Equal(t, []StorageVolume{{ID: "receiver", RootDir: receiverRoot}}, manager.receiver.storageRouter.volumes)
+	require.Equal(t, map[string]string{"receiver": receiverRoot}, manager.receiver.volumeRoots)
+}
+
+func TestAuditManagerKeepsSeparateReceiverRootOutOfLocalCaptureVolumes(t *testing.T) {
+	systemMount := newAuditTestMount(t)
+	receiverMount := newAuditTestMount(t)
+	root := filepath.Join(systemMount, "local-audit")
+	receiverRoot := filepath.Join(receiverMount, "receiver-audit")
+	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{
+		Enabled: true, RootDir: root, ReceiverRootDir: receiverRoot, ReceiverEnabled: true,
+		ReceiverToken: "receiver-token-with-enough-entropy-for-tests", AutoDiscoverVolumes: true,
+		WorkerCount: 1, QueueSize: 4, MaxRecordBytes: 1 << 20,
+	}}, nil, &memoryFileRepository{})
+	manager.partitionProvider = func() ([]requestAuditPartition, error) {
+		return []requestAuditPartition{
+			{device: "/dev/system", mountPoint: systemMount, filesystem: "ext4", identity: "system-fs", options: []string{"rw"}},
+			{device: "/dev/receiver", mountPoint: receiverMount, filesystem: "xfs", identity: "receiver-fs", options: []string{"rw"}},
+		}, nil
+	}
+	manager.mountPointPresent = func(path string) (bool, error) { return path == systemMount || path == receiverMount, nil }
+
+	require.NoError(t, manager.Start(context.Background()))
+	t.Cleanup(func() { require.NoError(t, manager.Stop(context.Background())) })
+
+	require.Equal(t, []StorageVolume{{ID: "default", RootDir: root}}, manager.localStorageVolumes())
+	require.ElementsMatch(t, []StorageVolume{
+		{ID: "receiver", RootDir: receiverRoot},
+		{ID: "default", RootDir: root},
+	}, manager.receiver.storageRouter.volumes)
+	for _, volume := range manager.localStorageVolumes() {
+		require.NotEqual(t, receiverMount, volume.MountPoint)
+	}
+}
+
 func TestAuditManagerMiddlewareRemainsEnabledWhenStaticSwitchIsDisabled(t *testing.T) {
 	m := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{Enabled: false}}, nil, nil)
 	options := m.MiddlewareOptions()
@@ -907,6 +1128,70 @@ func TestAuditManagerPersistsExportOwnerAcrossRestarts(t *testing.T) {
 	require.FileExists(t, filepath.Join(root, ".node-id"))
 }
 
+func TestAuditManagerPersistsIdentityOnMountedVolume(t *testing.T) {
+	systemRoot := t.TempDir()
+	mountPoint := filepath.Join(t.TempDir(), "disk-a")
+	volumeRoot := filepath.Join(mountPoint, "request-audit")
+	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{
+		RootDir: systemRoot,
+		Volumes: []config.RequestAuditVolumeConfig{{ID: "disk-a", RootDir: volumeRoot, MountPoint: mountPoint}},
+	}}, nil, &memoryFileRepository{})
+	manager.mountPointPresent = func(path string) (bool, error) { return path == mountPoint, nil }
+
+	require.NoError(t, manager.Start(context.Background()))
+	t.Cleanup(func() { require.NoError(t, manager.Stop(context.Background())) })
+
+	require.FileExists(t, filepath.Join(volumeRoot, ".node-id"))
+	require.NoFileExists(t, filepath.Join(systemRoot, ".node-id"))
+}
+
+func TestAuditManagerDoesNotPersistIdentityOnUnavailableConfiguredVolume(t *testing.T) {
+	systemRoot := t.TempDir()
+	mountPoint := filepath.Join(t.TempDir(), "disk-a")
+	volumeRoot := filepath.Join(mountPoint, "request-audit")
+	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{
+		RootDir: systemRoot,
+		Volumes: []config.RequestAuditVolumeConfig{{ID: "disk-a", RootDir: volumeRoot, MountPoint: mountPoint}},
+	}}, nil, &memoryFileRepository{})
+	manager.mountPointPresent = func(string) (bool, error) { return false, nil }
+
+	err := manager.loadExportOwner()
+
+	require.ErrorContains(t, err, "no request audit storage volumes are available")
+	require.NoFileExists(t, filepath.Join(systemRoot, ".node-id"))
+	require.NoDirExists(t, volumeRoot)
+}
+
+func TestAuditManagerAllowsLocalThresholdWithoutOverflowDestination(t *testing.T) {
+	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{
+		RootDir: t.TempDir(), DiskThresholdPercent: 90,
+	}}, nil, nil)
+
+	require.NoError(t, manager.initializeStorage())
+	require.NotNil(t, manager.storageRouter)
+}
+
+func TestAuditManagerReadsLegacyStorageNodeFromExportOwner(t *testing.T) {
+	root := t.TempDir()
+	relativePath := filepath.Join("2026", "12", "legacy.json")
+	payload := []byte(`{"request_id":"legacy"}`)
+	fullPath := filepath.Join(root, relativePath)
+	require.NoError(t, os.MkdirAll(filepath.Dir(fullPath), 0o750))
+	require.NoError(t, os.WriteFile(fullPath, payload, 0o640))
+	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{
+		RootDir: root, NodeID: "stable-node-id",
+	}}, nil, nil)
+	manager.exportOwner = "legacy-export-owner"
+	manager.volumeRoots["default"] = root
+
+	actual, err := manager.ReadIndexedFile(context.Background(), FileIndex{
+		StorageNodeID: "legacy-export-owner", StorageVolumeID: "default", FilePath: filepath.ToSlash(relativePath),
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, payload, actual)
+}
+
 func TestAuditManagerNodeIdentityRequiresDurableDirectoryEntry(t *testing.T) {
 	root := t.TempDir()
 	directorySyncErr := errors.New("directory sync unavailable")
@@ -918,6 +1203,25 @@ func TestAuditManagerNodeIdentityRequiresDurableDirectoryEntry(t *testing.T) {
 	require.ErrorIs(t, err, directorySyncErr)
 	_, statErr := os.Stat(filepath.Join(root, ".node-id"))
 	require.ErrorIs(t, statErr, os.ErrNotExist)
+}
+
+func TestWriteAtomicJSONKeepsRenamedFileWhenDirectorySyncFails(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "manifest.json")
+	initial := map[string]string{"state": "stage"}
+	require.NoError(t, writeAtomicJSON(path, initial, syncDirectory))
+	directorySyncErr := errors.New("directory sync unavailable")
+
+	err := writeAtomicJSON(path, map[string]string{"state": "restore"}, func(string) error {
+		return directorySyncErr
+	})
+
+	require.ErrorIs(t, err, directorySyncErr)
+	body, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	var current map[string]string
+	require.NoError(t, json.Unmarshal(body, &current))
+	require.Equal(t, "restore", current["state"])
 }
 
 func TestAuditManagerActiveRecorderAndQueueCountersAreRaceSafe(t *testing.T) {

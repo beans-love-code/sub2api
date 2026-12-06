@@ -339,6 +339,8 @@ type BaiduNetdiskUploadItem struct {
 	ModelName          string                          `json:"model_name"`
 	RemoteDir          string                          `json:"remote_dir"`
 	SourcePath         string                          `json:"-"`
+	SourceStorageNodeID   string                       `json:"-"`
+	SourceStorageVolumeID string                       `json:"-"`
 	SourceSize         int64                           `json:"-"`
 	SourceSHA256       string                          `json:"-"`
 	SourceCreatedAt    time.Time                       `json:"-"`

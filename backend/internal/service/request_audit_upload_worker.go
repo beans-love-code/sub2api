@@ -330,6 +330,8 @@ func (w *RequestAuditUploadWorker) processPendingCleanup(ctx context.Context, cl
 			RequestID:      item.SourceRequestID,
 			RequestedModel: item.ModelName,
 			FilePath:       item.SourcePath,
+			StorageNodeID:  item.SourceStorageNodeID,
+			StorageVolumeID: item.SourceStorageVolumeID,
 			FileSize:       item.SourceSize,
 			SHA256:         item.SourceSHA256,
 		}

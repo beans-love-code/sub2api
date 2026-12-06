@@ -259,7 +259,7 @@ func (h *RequestAuditHandler) FileDetail(c *gin.Context) {
 		response.InternalError(c, "Request audit manager is unavailable")
 		return
 	}
-	payload, err := h.manager.ReadFile(index.FilePath)
+	payload, err := h.manager.ReadIndexedFile(c.Request.Context(), index)
 	if err != nil {
 		if errors.Is(err, requestaudit.ErrUnsafeFilePath) {
 			response.BadRequest(c, "Invalid request audit file path")

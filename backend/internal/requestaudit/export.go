@@ -84,10 +84,14 @@ type ExportCreateOptions struct {
 }
 
 type ExportOptions struct {
-	RootDir        string
-	OwnerID        string
-	Repository     exportSource
-	Store          ExportStore
+	RootDir    string
+	OwnerID    string
+	Repository exportSource
+	Store      ExportStore
+	// ReadFile optionally resolves an indexed record from storage other than
+	// the local audit root. The complete index is provided so callers can use
+	// StorageNodeID to select the backing node.
+	ReadFile       func(context.Context, FileIndex) ([]byte, error)
 	ChunkSizeBytes int64
 	BatchSize      int
 	Now            func() time.Time
@@ -177,6 +181,7 @@ type ExportService struct {
 	ownerID       string
 	source        exportSource
 	store         ExportStore
+	storageReader func(context.Context, FileIndex) ([]byte, error)
 	chunkSize     int64
 	batchSize     int
 	now           func() time.Time
@@ -217,7 +222,8 @@ func NewExportService(options ExportOptions) *ExportService {
 	}
 	return &ExportService{
 		rootDir: root, ownerID: ownerID, source: options.Repository, store: store,
-		chunkSize: options.ChunkSizeBytes, batchSize: options.BatchSize, now: options.Now,
+		storageReader: options.ReadFile,
+		chunkSize:     options.ChunkSizeBytes, batchSize: options.BatchSize, now: options.Now,
 		syncDirectory: syncDirectory,
 	}
 }
@@ -419,7 +425,7 @@ func (s *ExportService) writeChunk(ctx context.Context, job *ExportJob, chunkNo 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		body, err := s.readFile(item.FilePath)
+		body, err := s.readRecordFile(ctx, item)
 		if err != nil {
 			return nil, err
 		}
@@ -625,6 +631,13 @@ func (s *ExportService) readFile(relative string) ([]byte, error) {
 		return nil, err
 	}
 	return os.ReadFile(path)
+}
+
+func (s *ExportService) readRecordFile(ctx context.Context, index FileIndex) ([]byte, error) {
+	if s != nil && s.storageReader != nil {
+		return s.storageReader(ctx, index)
+	}
+	return s.readFile(index.FilePath)
 }
 
 func (s *ExportService) safePath(relative string) (string, error) {
@@ -1235,7 +1248,7 @@ func (m *Manager) exportService() (*ExportService, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewExportService(ExportOptions{RootDir: m.static.RootDir, OwnerID: m.exportOwner, Repository: source, Store: store}), nil
+	return NewExportService(ExportOptions{RootDir: m.static.RootDir, OwnerID: m.exportOwner, Repository: source, Store: store, ReadFile: m.ReadIndexedFile}), nil
 }
 
 func (m *Manager) beginExportOperation(ctx context.Context) (context.Context, func(), bool) {

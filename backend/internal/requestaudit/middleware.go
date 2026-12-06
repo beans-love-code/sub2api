@@ -19,6 +19,7 @@ type MiddlewareOptions struct {
 	FailureMode     FailureMode
 	MaxRecordBytes  int64
 	Store           *SnapshotStore
+	StorageRouter   *storageRouter
 	NewRecorder     func(RecorderOptions) (*Recorder, error)
 	OnRecorderStart func()
 	OnRecorderEnd   func()
@@ -63,7 +64,7 @@ func NewMiddleware(options MiddlewareOptions) gin.HandlerFunc {
 		}
 		metadata.RequestID = requestID
 		metadata.CreatedAt = time.Now().UTC()
-		recorder, err := options.NewRecorder(RecorderOptions{
+		recorderOptions := RecorderOptions{
 			RootDir:        options.RootDir,
 			RequestID:      requestID,
 			MaxRecordBytes: options.MaxRecordBytes,
@@ -72,7 +73,26 @@ func NewMiddleware(options MiddlewareOptions) gin.HandlerFunc {
 			FailureMode:    options.FailureMode,
 			OnCommit:       options.OnCommit,
 			OnTruncated:    options.OnTruncated,
-		})
+		}
+		if options.StorageRouter != nil {
+			spool, storageNodeID, storageVolumeID, remote, spoolErr := options.StorageRouter.OpenSpoolWithVolume(c.Request.Context(), requestID)
+			if spoolErr != nil {
+				if options.FailureMode == FailureModeFailClosed {
+					c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "request audit unavailable"})
+					return
+				}
+				c.Next()
+				return
+			}
+			recorderOptions.Spool = spool
+			recorderOptions.Metadata.StorageNodeID = storageNodeID
+			recorderOptions.Metadata.StorageVolumeID = storageVolumeID
+			if remote {
+				// The receiver finalizes committed remote spools itself.
+				recorderOptions.OnCommit = nil
+			}
+		}
+		recorder, err := options.NewRecorder(recorderOptions)
 		if err != nil {
 			if options.FailureMode == FailureModeFailClosed {
 				c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "request audit unavailable"})

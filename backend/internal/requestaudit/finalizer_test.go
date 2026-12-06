@@ -1269,3 +1269,9 @@ func (r *memoryFileRepository) UpsertBatch(_ context.Context, indexes []FileInde
 	r.upserts = append(r.upserts, indexes...)
 	return r.err
 }
+
+func TestIndexFromRecordPreservesStorageNodeID(t *testing.T) {
+	record := NewRecordV2(MetadataV2{RequestID: "storage-node-index", StorageNodeID: "remote-storage-1", CreatedAt: time.Now().UTC()})
+	index := indexFromRecord(record)
+	require.Equal(t, "remote-storage-1", index.StorageNodeID)
+}

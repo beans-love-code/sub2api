@@ -1918,14 +1918,40 @@ type UsageCleanupConfig struct {
 // RequestAuditConfig controls request-audit resource limits and compatibility
 // settings. Runtime capture policy is stored separately and controls capture.
 type RequestAuditConfig struct {
-	Enabled               bool   `mapstructure:"enabled"`
-	RootDir               string `mapstructure:"root_dir"`
+	Enabled bool   `mapstructure:"enabled"`
+	RootDir string `mapstructure:"root_dir"`
+	// Volumes optionally lists local audit roots. When empty, RootDir is used
+	// as the legacy default volume.
+	Volumes []RequestAuditVolumeConfig `mapstructure:"volumes"`
+	// AutoDiscoverVolumes adds mounted, writable local filesystems at startup.
+	AutoDiscoverVolumes bool `mapstructure:"auto_discover_volumes"`
+	// NodeID is a stable identifier for this Sub2API process, independent of its address.
+	NodeID string `mapstructure:"node_id"`
+	// DiskThresholdPercent selects overflow storage when all configured local volumes reach this usage percentage.
+	DiskThresholdPercent int `mapstructure:"disk_threshold_percent"`
+	// OverflowReceiverNodeID and URL identify the Sub2API process that accepts overflow audit spools.
+	OverflowReceiverNodeID string `mapstructure:"overflow_receiver_node_id"`
+	OverflowReceiverURL    string `mapstructure:"overflow_receiver_url"`
+	// OverflowReceiverToken authenticates this process to its configured overflow receiver.
+	OverflowReceiverToken string `mapstructure:"overflow_receiver_token" json:"-"`
+	// ReceiverEnabled enables the private internal API for accepting audit spools and file operations.
+	ReceiverEnabled bool `mapstructure:"receiver_enabled"`
+	// ReceiverToken authenticates callers of the internal audit receiver API.
+	ReceiverToken string `mapstructure:"receiver_token" json:"-"`
+	// ReceiverRootDir is the private local storage root used by accepted audit spools.
+	ReceiverRootDir       string `mapstructure:"receiver_root_dir"`
 	FailureMode           string `mapstructure:"failure_mode"`
 	WorkerCount           int    `mapstructure:"worker_count"`
 	QueueSize             int    `mapstructure:"queue_size"`
 	MaxRecordBytes        int64  `mapstructure:"max_record_bytes"`
 	StaleOpenAfterSeconds int    `mapstructure:"stale_open_after_seconds"`
 	ScanIntervalSeconds   int    `mapstructure:"scan_interval_seconds"`
+}
+
+type RequestAuditVolumeConfig struct {
+	ID         string `mapstructure:"id"`
+	RootDir    string `mapstructure:"root_dir"`
+	MountPoint string `mapstructure:"mount_point"`
 }
 
 // BaiduNetdiskConfig controls the optional request-audit upload pipeline.
@@ -2104,6 +2130,40 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 		cfg.RequestAudit.RootDir = filepath.Join(dataDir, "request-audit")
 	} else {
 		cfg.RequestAudit.RootDir = filepath.Clean(cfg.RequestAudit.RootDir)
+	}
+	for index := range cfg.RequestAudit.Volumes {
+		volume := &cfg.RequestAudit.Volumes[index]
+		volume.ID = strings.TrimSpace(volume.ID)
+		volume.RootDir = strings.TrimSpace(volume.RootDir)
+		if volume.RootDir == "" {
+			volume.RootDir = cfg.RequestAudit.RootDir
+		}
+		if volume.RootDir != "" {
+			if absolute, absErr := filepath.Abs(filepath.Clean(volume.RootDir)); absErr == nil {
+				volume.RootDir = absolute
+			} else {
+				volume.RootDir = filepath.Clean(volume.RootDir)
+			}
+		}
+		volume.MountPoint = strings.TrimSpace(volume.MountPoint)
+		if volume.MountPoint != "" {
+			if absolute, absErr := filepath.Abs(filepath.Clean(volume.MountPoint)); absErr == nil {
+				volume.MountPoint = absolute
+			} else {
+				volume.MountPoint = filepath.Clean(volume.MountPoint)
+			}
+		}
+	}
+	cfg.RequestAudit.NodeID = strings.TrimSpace(cfg.RequestAudit.NodeID)
+	cfg.RequestAudit.OverflowReceiverNodeID = strings.TrimSpace(cfg.RequestAudit.OverflowReceiverNodeID)
+	cfg.RequestAudit.OverflowReceiverURL = strings.TrimSpace(cfg.RequestAudit.OverflowReceiverURL)
+	cfg.RequestAudit.OverflowReceiverToken = strings.TrimSpace(cfg.RequestAudit.OverflowReceiverToken)
+	cfg.RequestAudit.ReceiverToken = strings.TrimSpace(cfg.RequestAudit.ReceiverToken)
+	cfg.RequestAudit.ReceiverRootDir = strings.TrimSpace(cfg.RequestAudit.ReceiverRootDir)
+	if cfg.RequestAudit.ReceiverRootDir == "" {
+		cfg.RequestAudit.ReceiverRootDir = cfg.RequestAudit.RootDir
+	} else {
+		cfg.RequestAudit.ReceiverRootDir = filepath.Clean(cfg.RequestAudit.ReceiverRootDir)
 	}
 	cfg.RequestAudit.FailureMode = strings.ToLower(strings.TrimSpace(cfg.RequestAudit.FailureMode))
 	cfg.BaiduNetdisk.ClientID = strings.TrimSpace(cfg.BaiduNetdisk.ClientID)
@@ -2493,6 +2553,15 @@ func setDefaults() {
 	// Request audit (full request/response bodies are stored only in local files)
 	viper.SetDefault("request_audit.enabled", false)
 	viper.SetDefault("request_audit.root_dir", "")
+	viper.SetDefault("request_audit.auto_discover_volumes", true)
+	viper.SetDefault("request_audit.node_id", "")
+	viper.SetDefault("request_audit.disk_threshold_percent", 90)
+	viper.SetDefault("request_audit.overflow_receiver_node_id", "")
+	viper.SetDefault("request_audit.overflow_receiver_url", "")
+	viper.SetDefault("request_audit.overflow_receiver_token", "")
+	viper.SetDefault("request_audit.receiver_enabled", false)
+	viper.SetDefault("request_audit.receiver_token", "")
+	viper.SetDefault("request_audit.receiver_root_dir", "")
 	viper.SetDefault("request_audit.failure_mode", RequestAuditFailureModeFailOpen)
 	viper.SetDefault("request_audit.worker_count", 4)
 	viper.SetDefault("request_audit.queue_size", 256)
@@ -2950,6 +3019,87 @@ func (c *Config) Validate() error {
 	}
 	if c.RequestAudit.ScanIntervalSeconds < 1 || c.RequestAudit.ScanIntervalSeconds > 3600 {
 		return fmt.Errorf("request_audit.scan_interval_seconds must be between 1 and 3600")
+	}
+	if c.RequestAudit.DiskThresholdPercent < 0 || c.RequestAudit.DiskThresholdPercent > 100 {
+		return fmt.Errorf("request_audit.disk_threshold_percent must be between 0 and 100")
+	}
+	volumeIDs := make(map[string]struct{}, len(c.RequestAudit.Volumes))
+	volumeRoots := make(map[string]struct{}, len(c.RequestAudit.Volumes))
+	volumeMountPoints := make(map[string]struct{}, len(c.RequestAudit.Volumes))
+	for index, volume := range c.RequestAudit.Volumes {
+		if volume.ID == "" {
+			return fmt.Errorf("request_audit.volumes[%d].id is required", index)
+		}
+		if err := validateRequestAuditNodeID(volume.ID, fmt.Sprintf("request_audit.volumes[%d].id", index)); err != nil {
+			return err
+		}
+		if volume.RootDir == "" {
+			return fmt.Errorf("request_audit.volumes[%d].root_dir is required", index)
+		}
+		if volume.MountPoint == "" {
+			return fmt.Errorf("request_audit.volumes[%d].mount_point is required", index)
+		}
+		if !filepath.IsAbs(volume.RootDir) || !filepath.IsAbs(volume.MountPoint) {
+			return fmt.Errorf("request_audit.volumes[%d].root_dir and mount_point must be absolute paths", index)
+		}
+		relative, err := filepath.Rel(volume.MountPoint, volume.RootDir)
+		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("request_audit.volumes[%d].root_dir must be inside mount_point", index)
+		}
+		if _, exists := volumeIDs[volume.ID]; exists {
+			return fmt.Errorf("request_audit.volumes[%d].id duplicates another volume", index)
+		}
+		if _, exists := volumeRoots[volume.RootDir]; exists {
+			return fmt.Errorf("request_audit.volumes[%d].root_dir duplicates another volume", index)
+		}
+		if _, exists := volumeMountPoints[volume.MountPoint]; exists {
+			return fmt.Errorf("request_audit.volumes[%d].mount_point duplicates another volume", index)
+		}
+		volumeIDs[volume.ID] = struct{}{}
+		volumeRoots[volume.RootDir] = struct{}{}
+		volumeMountPoints[volume.MountPoint] = struct{}{}
+	}
+	if err := validateRequestAuditNodeID(c.RequestAudit.NodeID, "request_audit.node_id"); err != nil {
+		return err
+	}
+	if err := validateRequestAuditNodeID(c.RequestAudit.OverflowReceiverNodeID, "request_audit.overflow_receiver_node_id"); err != nil {
+		return err
+	}
+	overflowReceiverConfigured := c.RequestAudit.OverflowReceiverNodeID != "" ||
+		c.RequestAudit.OverflowReceiverURL != "" || c.RequestAudit.OverflowReceiverToken != ""
+	if overflowReceiverConfigured {
+		if c.RequestAudit.NodeID == "" {
+			return fmt.Errorf("request_audit.node_id is required when overflow receiver is configured")
+		}
+		if c.RequestAudit.OverflowReceiverNodeID == "" {
+			return fmt.Errorf("request_audit.overflow_receiver_node_id is required when overflow receiver is configured")
+		}
+		if c.RequestAudit.OverflowReceiverURL == "" {
+			return fmt.Errorf("request_audit.overflow_receiver_url is required when overflow receiver is configured")
+		}
+		if c.RequestAudit.OverflowReceiverToken == "" {
+			return fmt.Errorf("request_audit.overflow_receiver_token is required when overflow receiver is configured")
+		}
+		if c.RequestAudit.NodeID == c.RequestAudit.OverflowReceiverNodeID {
+			return fmt.Errorf("request_audit.overflow_receiver_node_id must differ from request_audit.node_id")
+		}
+		if err := validateRequestAuditReceiverURL(c.RequestAudit.OverflowReceiverURL); err != nil {
+			return fmt.Errorf("request_audit.overflow_receiver_url: %w", err)
+		}
+		if err := validateRequestAuditToken(c.RequestAudit.OverflowReceiverToken, "request_audit.overflow_receiver_token"); err != nil {
+			return err
+		}
+	}
+	if c.RequestAudit.ReceiverEnabled {
+		if c.RequestAudit.NodeID == "" {
+			return fmt.Errorf("request_audit.node_id is required when receiver is enabled")
+		}
+		if err := validateRequestAuditToken(c.RequestAudit.ReceiverToken, "request_audit.receiver_token"); err != nil {
+			return err
+		}
+		if strings.TrimSpace(c.RequestAudit.ReceiverRootDir) == "" {
+			return fmt.Errorf("request_audit.receiver_root_dir is required when receiver is enabled")
+		}
 	}
 	baiduClientID := strings.TrimSpace(c.BaiduNetdisk.ClientID)
 	baiduClientSecret := strings.TrimSpace(c.BaiduNetdisk.ClientSecret)
@@ -4082,6 +4232,61 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("dingtalk_connect: %w", err)
 	}
 	return nil
+}
+
+func validateRequestAuditNodeID(value, key string) error {
+	if value == "" {
+		return nil
+	}
+	if len(value) > 128 {
+		return fmt.Errorf("%s must be at most 128 characters", key)
+	}
+	for index, char := range value {
+		isASCIIAlpha := char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z'
+		isASCIIDigit := char >= '0' && char <= '9'
+		if !isASCIIAlpha && !isASCIIDigit && !(index > 0 && (char == '-' || char == '_' || char == '.')) {
+			return fmt.Errorf("%s must start with an ASCII letter or digit and contain only ASCII letters, digits, '.', '_' or '-'", key)
+		}
+	}
+	return nil
+}
+
+func validateRequestAuditToken(value, key string) error {
+	if len([]byte(value)) < 32 {
+		return fmt.Errorf("%s must contain at least 32 bytes", key)
+	}
+	return nil
+}
+
+func validateRequestAuditReceiverURL(rawURL string) error {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("must be an absolute HTTP or HTTPS URL")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("must be an absolute HTTP or HTTPS URL without credentials, query, or fragment")
+	}
+	if scheme == "https" || isPrivateRequestAuditHost(parsed.Hostname()) {
+		return nil
+	}
+	return fmt.Errorf("must use HTTPS for public hosts")
+}
+
+func isPrivateRequestAuditHost(host string) bool {
+	if address, err := netip.ParseAddr(host); err == nil {
+		return address.IsPrivate() || address.IsLoopback() || address.IsLinkLocalUnicast()
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if !strings.Contains(host, ".") {
+		return true // Single-label hostnames are commonly private service names.
+	}
+	for _, suffix := range []string{".localhost", ".local", ".internal", ".lan", ".svc"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeStringSlice(values []string) []string {

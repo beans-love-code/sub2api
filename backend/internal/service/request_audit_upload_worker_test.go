@@ -871,6 +871,22 @@ func TestRequestAuditUploadWorkerCleansCommittedSourceInSameRun(t *testing.T) {
 	}
 }
 
+func TestRequestAuditUploadWorkerRoutesPendingCleanupToPersistedStorageLocation(t *testing.T) {
+	worker, _, uploads, _ := newWorkerFixture(t, BaiduUploadItemUploaded, 0, time.Time{})
+	uploads.item.CleanupStatus = BaiduCleanupPending
+	uploads.item.SourceStorageNodeID = "overflow-store"
+	uploads.item.SourceStorageVolumeID = "archive-volume"
+	cleaner := &fakeRequestAuditSourceCleaner{}
+	worker.cleaner = cleaner
+
+	err := worker.processPendingCleanup(context.Background(), uploads)
+
+	require.NoError(t, err)
+	got := cleaner.lastItem()
+	require.Equal(t, "overflow-store", got.StorageNodeID)
+	require.Equal(t, "archive-volume", got.StorageVolumeID)
+}
+
 func TestRequestAuditUploadWorkerCleanupFailureRetriesWithoutReupload(t *testing.T) {
 	now := time.Date(2026, 8, 16, 11, 0, 0, 0, time.UTC)
 	worker, _, uploads, client := newWorkerFixture(t, BaiduUploadItemPending, 0, time.Time{})

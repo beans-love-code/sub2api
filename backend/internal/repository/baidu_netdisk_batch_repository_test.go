@@ -775,7 +775,7 @@ func batchItemRows() *sqlmock.Rows {
 func batchItemValues(id, sourceID, groupID, accountID int64, model, remoteDir string, sourceSize int64, sha string, sourceCreatedAt time.Time) []driver.Value {
 	return []driver.Value{
 		id, sourceID, sourceID, "request-" + model, groupID, accountID,
-		model, remoteDir, "/audit/" + model + ".json", sourceSize, sha, sourceCreatedAt,
+		model, remoteDir, "/audit/" + model + ".json", "node-a", "volume-a", sourceSize, sha, sourceCreatedAt,
 		"routed", 0, "", nil, "pending", 0, "", "waiting", 0, "", nil, "", nil, nil,
 		sourceCreatedAt, sourceCreatedAt,
 	}

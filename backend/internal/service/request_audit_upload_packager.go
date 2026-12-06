@@ -3,6 +3,7 @@ package service
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -22,16 +23,27 @@ import (
 )
 
 type RequestAuditUploadPackager struct {
-	audits     requestaudit.Repository
-	uploads    BaiduNetdiskUploadRepository
-	groups     BaiduNetdiskModelGroupRepository
-	accounts   BaiduNetdiskAccountRepository
-	sourceRoot string
-	uploadRoot string
+	audits          requestaudit.Repository
+	uploads         BaiduNetdiskUploadRepository
+	groups          BaiduNetdiskModelGroupRepository
+	accounts        BaiduNetdiskAccountRepository
+	sourceRoot      string
+	uploadRoot      string
+	readIndexedFile func(context.Context, requestaudit.FileIndex) ([]byte, error)
 }
 
 func NewRequestAuditUploadPackager(audits requestaudit.Repository, uploads BaiduNetdiskUploadRepository, groups BaiduNetdiskModelGroupRepository, accounts BaiduNetdiskAccountRepository, sourceRoot, uploadRoot string) *RequestAuditUploadPackager {
 	return &RequestAuditUploadPackager{audits: audits, uploads: uploads, groups: groups, accounts: accounts, sourceRoot: sourceRoot, uploadRoot: uploadRoot}
+}
+
+// SetIndexedFileReader injects storage-aware audit reads. When configured,
+// PackItem and PackBatch use it for every source record, allowing records
+// stored on an overflow receiver to be packaged without assuming that the
+// file exists below sourceRoot on this process.
+func (p *RequestAuditUploadPackager) SetIndexedFileReader(reader func(context.Context, requestaudit.FileIndex) ([]byte, error)) {
+	if p != nil {
+		p.readIndexedFile = reader
+	}
 }
 
 func (p *RequestAuditUploadPackager) PackItem(ctx context.Context, item BaiduNetdiskUploadItem) (BaiduNetdiskUploadJob, error) {
@@ -48,31 +60,12 @@ func (p *RequestAuditUploadPackager) PackItem(ctx context.Context, item BaiduNet
 	if err := requestaudit.ValidateRelativeFilePath(index.FilePath); err != nil {
 		return BaiduNetdiskUploadJob{}, err
 	}
-	source := filepath.Join(p.sourceRoot, filepath.FromSlash(index.FilePath))
-	rootAbs, err := filepath.Abs(p.sourceRoot)
-	if err != nil {
-		return BaiduNetdiskUploadJob{}, err
+	var payload []byte
+	if p.readIndexedFile != nil {
+		payload, err = p.readIndexedFile(ctx, index)
+	} else {
+		payload, err = readLocalAuditFile(p.sourceRoot, index.FilePath)
 	}
-	sourceAbs, err := filepath.Abs(source)
-	if err != nil || !isWithinPath(rootAbs, sourceAbs) {
-		return BaiduNetdiskUploadJob{}, requestaudit.ErrUnsafeFilePath
-	}
-	rootReal, err := filepath.EvalSymlinks(rootAbs)
-	if err != nil {
-		return BaiduNetdiskUploadJob{}, err
-	}
-	info, err := os.Lstat(sourceAbs)
-	if err != nil {
-		return BaiduNetdiskUploadJob{}, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return BaiduNetdiskUploadJob{}, requestaudit.ErrUnsafeFilePath
-	}
-	sourceReal, err := filepath.EvalSymlinks(sourceAbs)
-	if err != nil || !isWithinPath(rootReal, sourceReal) {
-		return BaiduNetdiskUploadJob{}, requestaudit.ErrUnsafeFilePath
-	}
-	payload, err := os.ReadFile(sourceReal)
 	if err != nil {
 		return BaiduNetdiskUploadJob{}, err
 	}
@@ -259,7 +252,7 @@ func (p *RequestAuditUploadPackager) writeBatchZIP(ctx context.Context, destinat
 	}
 	for index := range batch.Items {
 		item := batch.Items[index]
-		source, sourceIndex, err := openBatchAuditSource(p.sourceRoot, item)
+		source, sourceIndex, err := p.openBatchAuditSource(ctx, item)
 		if err != nil {
 			_ = writer.Close()
 			return err
@@ -398,7 +391,24 @@ func validDeterministicZIPEntry(entry *zip.File) bool {
 	return entry != nil && entry.Modified.UTC().Equal(time.Unix(0, 0).UTC()) && entry.Mode().IsRegular() && entry.Mode().Perm() == 0o600
 }
 
-func openBatchAuditSource(sourceRoot string, item BaiduNetdiskUploadItem) (*os.File, requestaudit.FileIndex, error) {
+func (p *RequestAuditUploadPackager) openBatchAuditSource(ctx context.Context, item BaiduNetdiskUploadItem) (io.ReadCloser, requestaudit.FileIndex, error) {
+	sourceIndex := batchSourceIndex(item)
+	if p != nil && p.readIndexedFile != nil {
+		if p.audits != nil && item.SourceAuditFileID > 0 {
+			if indexed, err := p.audits.GetByID(ctx, item.SourceAuditFileID); err == nil {
+				sourceIndex = indexed
+			}
+		}
+		payload, err := p.readIndexedFile(ctx, sourceIndex)
+		if err != nil {
+			return nil, requestaudit.FileIndex{}, packagingIntegrityError(err, "read indexed source audit file")
+		}
+		return io.NopCloser(bytes.NewReader(payload)), sourceIndex, nil
+	}
+	return openLocalBatchAuditSource(p.sourceRoot, item)
+}
+
+func openLocalBatchAuditSource(sourceRoot string, item BaiduNetdiskUploadItem) (*os.File, requestaudit.FileIndex, error) {
 	if err := requestaudit.ValidateRelativeFilePath(item.SourcePath); err != nil {
 		return nil, requestaudit.FileIndex{}, packagingIntegrityError(err, "source path is unsafe")
 	}
@@ -453,15 +463,51 @@ func openBatchAuditSource(sourceRoot string, item BaiduNetdiskUploadItem) (*os.F
 	return file, batchSourceIndex(item), nil
 }
 
+func readLocalAuditFile(sourceRoot, relativePath string) ([]byte, error) {
+	if err := requestaudit.ValidateRelativeFilePath(relativePath); err != nil {
+		return nil, err
+	}
+	rootAbs, err := filepath.Abs(sourceRoot)
+	if err != nil {
+		return nil, err
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return nil, err
+	}
+	sourceAbs := filepath.Join(rootAbs, filepath.FromSlash(relativePath))
+	if !isWithinPath(rootAbs, sourceAbs) {
+		return nil, requestaudit.ErrUnsafeFilePath
+	}
+	sourceReal, err := filepath.EvalSymlinks(sourceAbs)
+	if err != nil {
+		return nil, err
+	}
+	expectedReal := filepath.Join(rootReal, filepath.FromSlash(relativePath))
+	if !isWithinPath(rootReal, sourceReal) || filepath.Clean(sourceReal) != filepath.Clean(expectedReal) {
+		return nil, requestaudit.ErrUnsafeFilePath
+	}
+	info, err := os.Lstat(sourceAbs)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, requestaudit.ErrUnsafeFilePath
+	}
+	return os.ReadFile(sourceReal)
+}
+
 func batchSourceIndex(item BaiduNetdiskUploadItem) requestaudit.FileIndex {
 	return requestaudit.FileIndex{
-		ID:             item.SourceAuditFileID,
-		RequestID:      item.SourceRequestID,
-		RequestedModel: item.ModelName,
-		FilePath:       item.SourcePath,
-		FileSize:       item.SourceSize,
-		SHA256:         item.SourceSHA256,
-		CreatedAt:      item.SourceCreatedAt,
+		ID:              item.SourceAuditFileID,
+		RequestID:       item.SourceRequestID,
+		RequestedModel:  item.ModelName,
+		FilePath:        item.SourcePath,
+		FileSize:        item.SourceSize,
+		SHA256:          item.SourceSHA256,
+		CreatedAt:       item.SourceCreatedAt,
+		StorageNodeID:   item.SourceStorageNodeID,
+		StorageVolumeID: item.SourceStorageVolumeID,
 	}
 }
 

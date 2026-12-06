@@ -1136,14 +1136,18 @@ func ProvideChannelMonitorV2Aggregator(repo ChannelMonitorV2Repository, db *sql.
 
 // ProvideRequestAuditUploadPackager binds the audit root from configuration;
 // the packager itself only sees relative paths from the audit repository.
-func ProvideRequestAuditUploadPackager(audits requestaudit.Repository, uploads BaiduNetdiskUploadRepository, groups BaiduNetdiskModelGroupRepository, accounts BaiduNetdiskAccountRepository, cfg *config.Config) *RequestAuditUploadPackager {
+func ProvideRequestAuditUploadPackager(audits requestaudit.Repository, uploads BaiduNetdiskUploadRepository, groups BaiduNetdiskModelGroupRepository, accounts BaiduNetdiskAccountRepository, auditManager *requestaudit.Manager, cfg *config.Config) *RequestAuditUploadPackager {
 	sourceRoot := "data/request-audit"
 	uploadRoot := "data/request-audit-upload"
 	if cfg != nil {
 		sourceRoot = cfg.RequestAudit.RootDir
 		uploadRoot = cfg.BaiduNetdisk.LocalRootDir
 	}
-	return NewRequestAuditUploadPackager(audits, uploads, groups, accounts, sourceRoot, uploadRoot)
+	packager := NewRequestAuditUploadPackager(audits, uploads, groups, accounts, sourceRoot, uploadRoot)
+	if auditManager != nil {
+		packager.SetIndexedFileReader(auditManager.ReadIndexedFile)
+	}
+	return packager
 }
 
 func ProvideRequestAuditUploadWorker(accounts BaiduNetdiskAccountRepository, uploads BaiduNetdiskUploadRepository, packager *RequestAuditUploadPackager, client BaiduNetdiskUploadClient, accountService *BaiduNetdiskService, cleaner *requestaudit.Manager, cfg *config.Config, runtimeSettings *BaiduNetdiskRuntimeSettingsService) *RequestAuditUploadWorker {

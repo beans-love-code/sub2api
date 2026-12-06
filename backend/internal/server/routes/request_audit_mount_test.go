@@ -53,6 +53,25 @@ func TestRequestAuditMiddlewareIsMountedOnEveryTextGenerationRouteGroup(t *testi
 	require.Less(t, antigravityAuth, antigravityAudit)
 }
 
+func TestRequestAuditReceiverRouteIsMountedOutsideAdminRoutes(t *testing.T) {
+	body, err := os.ReadFile("../router.go")
+	require.NoError(t, err)
+	source := string(body)
+
+	guard := strings.Index(source, "if len(requestAudit) > 0 && requestAudit[0] != nil")
+	require.NotEqual(t, -1, guard)
+	receiver := strings.Index(source[guard:], "if receiver := requestAudit[0].AuditReceiver(); receiver != nil")
+	require.NotEqual(t, -1, receiver)
+	receiver += guard
+	mount := strings.Index(source[receiver:], `r.Any("/internal/request-audit/*path", gin.WrapH(receiver))`)
+	require.NotEqual(t, -1, mount)
+	mount += receiver
+	common := strings.Index(source[mount:], "routes.RegisterCommonRoutes(r)")
+	require.NotEqual(t, -1, common)
+	common += mount
+	require.Less(t, mount, common)
+}
+
 func TestRequestAuditMiddlewareIsMountedAfterGeminiAuthentication(t *testing.T) {
 	body, err := os.ReadFile("gateway.go")
 	require.NoError(t, err)

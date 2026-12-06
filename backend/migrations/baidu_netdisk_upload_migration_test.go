@@ -90,6 +90,23 @@ func TestRequestAuditUploadCleanupMigrationContract(t *testing.T) {
 	}
 }
 
+func TestRequestAuditUploadSourceStorageMigrationContract(t *testing.T) {
+	raw, err := FS.ReadFile("256_request_audit_upload_source_storage.sql")
+	require.NoError(t, err)
+	sql := strings.ToLower(strings.Join(strings.Fields(string(raw)), " "))
+	for _, fragment := range []string{
+		"add column if not exists source_storage_node_id varchar(191) not null default ''",
+		"add column if not exists source_storage_volume_id varchar(191) not null default ''",
+		"update request_audit_upload_items as item",
+		"from request_audit_files as source",
+		"nullif(source.storage_node_id, '')",
+		"nullif(source.storage_volume_id, '')",
+		"item.source_audit_file_id = source.id",
+	} {
+		require.Contains(t, sql, fragment)
+	}
+}
+
 func TestRequestAuditUploadRoutingMigrationContract(t *testing.T) {
 	raw, err := FS.ReadFile("228_request_audit_upload_routing.sql")
 	require.NoError(t, err)
