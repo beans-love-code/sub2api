@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -876,6 +877,8 @@ func TestRequestAuditUploadWorkerRoutesPendingCleanupToPersistedStorageLocation(
 	uploads.item.CleanupStatus = BaiduCleanupPending
 	uploads.item.SourceStorageNodeID = "overflow-store"
 	uploads.item.SourceStorageVolumeID = "archive-volume"
+	worker.packager.audits.(*fakePackagerAuditRepository).index.StorageNodeID = "overflow-store"
+	worker.packager.audits.(*fakePackagerAuditRepository).index.StorageVolumeID = "archive-volume"
 	cleaner := &fakeRequestAuditSourceCleaner{}
 	worker.cleaner = cleaner
 
@@ -885,6 +888,26 @@ func TestRequestAuditUploadWorkerRoutesPendingCleanupToPersistedStorageLocation(
 	got := cleaner.lastItem()
 	require.Equal(t, "overflow-store", got.StorageNodeID)
 	require.Equal(t, "archive-volume", got.StorageVolumeID)
+}
+
+func TestRequestAuditUploadWorkerResolvesLegacyCleanupLocationFromAuditIndex(t *testing.T) {
+	worker, _, uploads, _ := newWorkerFixture(t, BaiduUploadItemUploaded, 0, time.Time{})
+	uploads.item.CleanupStatus = BaiduCleanupPending
+	uploads.item.SourceStorageNodeID = ""
+	uploads.item.SourceStorageVolumeID = ""
+	indexed := worker.packager.audits.(*fakePackagerAuditRepository)
+	indexed.index.NodeID = "first-node"
+	indexed.index.StorageVolumeID = ""
+	cleaner := &fakeRequestAuditSourceCleaner{}
+	worker.cleaner = cleaner
+
+	err := worker.processPendingCleanup(context.Background(), uploads)
+
+	require.NoError(t, err)
+	got := cleaner.lastItem()
+	require.Equal(t, "first-node", got.NodeID)
+	require.Equal(t, "first-node", got.StorageNodeID)
+	require.Equal(t, "default", got.StorageVolumeID)
 }
 
 func TestRequestAuditUploadWorkerCleanupFailureRetriesWithoutReupload(t *testing.T) {
@@ -1014,6 +1037,7 @@ func TestRequestAuditUploadWorkerTreatsMissingSourceAsCleanupSuccess(t *testing.
 	uploads.item.CleanupStatus = BaiduCleanupPending
 	accounts.account.Enabled = false
 	accounts.credential.Enabled = false
+	worker.packager.audits.(*fakePackagerAuditRepository).getErr = sql.ErrNoRows
 	indexes := &workerRequestAuditIndexWriter{}
 	manager := requestaudit.NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{RootDir: t.TempDir()}}, nil, indexes)
 	prepareWorkerRunOnce(worker, uploads, manager)
@@ -1024,8 +1048,8 @@ func TestRequestAuditUploadWorkerTreatsMissingSourceAsCleanupSuccess(t *testing.
 	if uploads.item.CleanupStatus != BaiduCleanupCompleted {
 		t.Fatalf("cleanup status = %q, want completed for missing source", uploads.item.CleanupStatus)
 	}
-	if len(indexes.deletedIDs) != 1 || indexes.deletedIDs[0] != uploads.item.SourceAuditFileID {
-		t.Fatalf("deleted index ids = %v, want source audit id %d", indexes.deletedIDs, uploads.item.SourceAuditFileID)
+	if len(indexes.deletedIDs) != 0 {
+		t.Fatalf("deleted index ids = %v, want no deletion for an already-missing source", indexes.deletedIDs)
 	}
 }
 

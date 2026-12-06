@@ -1192,6 +1192,42 @@ func TestAuditManagerReadsLegacyStorageNodeFromExportOwner(t *testing.T) {
 	require.Equal(t, payload, actual)
 }
 
+func TestAuditManagerRoutesLegacyNodeIDInsteadOfAssumingLocal(t *testing.T) {
+	root := t.TempDir()
+	relativePath := filepath.Join("2026", "12", "legacy.json")
+	localPath := filepath.Join(root, relativePath)
+	require.NoError(t, os.MkdirAll(filepath.Dir(localPath), 0o750))
+	require.NoError(t, os.WriteFile(localPath, []byte("second-node-file"), 0o640))
+	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{
+		RootDir: root, NodeID: "second-node",
+	}}, nil, nil)
+	manager.volumeRoots["default"] = root
+
+	_, err := manager.ReadIndexedFile(context.Background(), FileIndex{
+		NodeID: "first-node", FilePath: filepath.ToSlash(relativePath),
+	})
+
+	require.ErrorContains(t, err, `request audit storage node "first-node" is unavailable`)
+	require.FileExists(t, localPath)
+}
+
+func TestAuditManagerRefusesUnknownLegacyStorageOwner(t *testing.T) {
+	root := t.TempDir()
+	relativePath := filepath.Join("2026", "12", "unknown.json")
+	localPath := filepath.Join(root, relativePath)
+	require.NoError(t, os.MkdirAll(filepath.Dir(localPath), 0o750))
+	require.NoError(t, os.WriteFile(localPath, []byte("must remain"), 0o640))
+	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{
+		RootDir: root, NodeID: "second-node",
+	}}, nil, nil)
+	manager.volumeRoots["default"] = root
+
+	_, err := manager.DeleteFiles(context.Background(), []FileIndex{{ID: 7, FilePath: filepath.ToSlash(relativePath)}})
+
+	require.ErrorContains(t, err, "storage node is missing")
+	require.FileExists(t, localPath)
+}
+
 func TestAuditManagerNodeIdentityRequiresDurableDirectoryEntry(t *testing.T) {
 	root := t.TempDir()
 	directorySyncErr := errors.New("directory sync unavailable")

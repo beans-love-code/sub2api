@@ -883,12 +883,18 @@ func (m *Manager) AuditReceiver() *AuditReceiver {
 }
 
 // ReadIndexedFile reads an audit file from the storage node recorded in its
-// index. Older indexes without a storage node remain local for compatibility.
+// index. Legacy rows use node_id as the storage node when storage_node_id is empty.
 func (m *Manager) ReadIndexedFile(ctx context.Context, index FileIndex) ([]byte, error) {
 	if m == nil {
 		return nil, errors.New("request audit manager is unavailable")
 	}
 	storageNodeID := strings.TrimSpace(index.StorageNodeID)
+	if storageNodeID == "" {
+		storageNodeID = strings.TrimSpace(index.NodeID)
+	}
+	if storageNodeID == "" {
+		return nil, errors.New("request audit storage node is missing")
+	}
 	if m.isLocalStorageNode(storageNodeID) {
 		return m.readVolumeFile(m.volumeIDForIndex(index), index.FilePath)
 	}
@@ -1161,6 +1167,13 @@ func (m *Manager) DeleteFiles(ctx context.Context, items []FileIndex) (DeleteRes
 	remote := make(map[string][]FileIndex)
 	for _, item := range items {
 		nodeID := strings.TrimSpace(item.StorageNodeID)
+		if nodeID == "" {
+			nodeID = strings.TrimSpace(item.NodeID)
+		}
+		if nodeID == "" {
+			return DeleteResult{Warnings: []string{}}, errors.New("request audit storage node is missing")
+		}
+		item.StorageNodeID = nodeID
 		if m.isLocalStorageNode(nodeID) {
 			local = append(local, item)
 			continue

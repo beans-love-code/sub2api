@@ -556,7 +556,10 @@ func mustPackagerRecord(t *testing.T, requestID string) []byte {
 	return data
 }
 
-type fakePackagerAuditRepository struct{ index requestaudit.FileIndex }
+type fakePackagerAuditRepository struct {
+	index  requestaudit.FileIndex
+	getErr error
+}
 
 func (f *fakePackagerAuditRepository) Upsert(context.Context, requestaudit.FileIndex) (int64, error) {
 	return f.index.ID, nil
@@ -565,7 +568,7 @@ func (f *fakePackagerAuditRepository) List(context.Context, requestaudit.FileFil
 	return requestaudit.FilePage{}, nil
 }
 func (f *fakePackagerAuditRepository) GetByID(context.Context, int64) (requestaudit.FileIndex, error) {
-	return f.index, nil
+	return f.index, f.getErr
 }
 func (f *fakePackagerAuditRepository) Summary(context.Context, requestaudit.FileFilter) (requestaudit.FileSummary, error) {
 	return requestaudit.FileSummary{}, nil

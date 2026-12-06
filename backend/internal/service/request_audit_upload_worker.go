@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -325,17 +326,31 @@ func (w *RequestAuditUploadWorker) processPendingCleanup(ctx context.Context, cl
 		return err
 	}
 	for _, item := range items {
-		index := requestaudit.FileIndex{
-			ID:             item.SourceAuditFileID,
-			RequestID:      item.SourceRequestID,
-			RequestedModel: item.ModelName,
-			FilePath:       item.SourcePath,
-			StorageNodeID:  item.SourceStorageNodeID,
-			StorageVolumeID: item.SourceStorageVolumeID,
-			FileSize:       item.SourceSize,
-			SHA256:         item.SourceSHA256,
+		var index requestaudit.FileIndex
+		var deleteErr error
+		if w.packager == nil || w.packager.audits == nil || item.SourceAuditFileID <= 0 {
+			deleteErr = errors.New("source audit index is unavailable for cleanup")
+		} else {
+			index, deleteErr = w.packager.audits.GetByID(ctx, item.SourceAuditFileID)
+			if errors.Is(deleteErr, sql.ErrNoRows) {
+				if _, err := cleanups.CompleteCleanup(ctx, item.ID, owner, w.currentTime()); err != nil {
+					return err
+				}
+				continue
+			}
+			if deleteErr == nil {
+				if strings.TrimSpace(index.StorageNodeID) == "" {
+					index.StorageNodeID = strings.TrimSpace(index.NodeID)
+				}
+				if strings.TrimSpace(index.StorageVolumeID) == "" {
+					index.StorageVolumeID = "default"
+				}
+			}
 		}
-		if _, deleteErr := w.cleaner.DeleteFiles(ctx, []requestaudit.FileIndex{index}); deleteErr != nil {
+		if deleteErr == nil {
+			_, deleteErr = w.cleaner.DeleteFiles(ctx, []requestaudit.FileIndex{index})
+		}
+		if deleteErr != nil {
 			nextRetry := w.currentTime().Add(w.retryDelay(item.CleanupAttempts + 1))
 			updated, failErr := cleanups.FailCleanup(ctx, item.ID, owner, deleteErr.Error(), nextRetry)
 			if failErr != nil {

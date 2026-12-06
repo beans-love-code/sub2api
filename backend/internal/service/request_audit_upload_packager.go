@@ -394,10 +394,15 @@ func validDeterministicZIPEntry(entry *zip.File) bool {
 func (p *RequestAuditUploadPackager) openBatchAuditSource(ctx context.Context, item BaiduNetdiskUploadItem) (io.ReadCloser, requestaudit.FileIndex, error) {
 	sourceIndex := batchSourceIndex(item)
 	if p != nil && p.readIndexedFile != nil {
-		if p.audits != nil && item.SourceAuditFileID > 0 {
-			if indexed, err := p.audits.GetByID(ctx, item.SourceAuditFileID); err == nil {
-				sourceIndex = indexed
+		if p.audits != nil {
+			if item.SourceAuditFileID <= 0 {
+				return nil, requestaudit.FileIndex{}, packagingIntegrityError(errors.New("source audit file ID is missing"), "read indexed source audit file")
 			}
+			indexed, err := p.audits.GetByID(ctx, item.SourceAuditFileID)
+			if err != nil {
+				return nil, requestaudit.FileIndex{}, packagingIntegrityError(err, "read indexed source audit file")
+			}
+			sourceIndex = indexed
 		}
 		payload, err := p.readIndexedFile(ctx, sourceIndex)
 		if err != nil {

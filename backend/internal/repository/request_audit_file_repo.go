@@ -24,7 +24,7 @@ const requestAuditFileUpsertSQL = `INSERT INTO request_audit_files (
 	requested_model, upstream_model, is_stream, status_code, complete, completion_reason,
 	schema_version, file_path, storage_node_id, storage_volume_id, file_size, sha256, created_at, node_id, node_name, node_ip)
 	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
-	ON CONFLICT (storage_node_id, storage_volume_id, file_path) DO UPDATE SET
+	ON CONFLICT (file_path) DO UPDATE SET
 	request_id=EXCLUDED.request_id, session_id=EXCLUDED.session_id, session_source=EXCLUDED.session_source, user_id=EXCLUDED.user_id,
 	api_key_id=EXCLUDED.api_key_id, group_id=EXCLUDED.group_id, account_id=EXCLUDED.account_id,
 	protocol=EXCLUDED.protocol, endpoint=EXCLUDED.endpoint, requested_model=EXCLUDED.requested_model,
@@ -44,7 +44,7 @@ const requestAuditFileBatchInsertPrefix = `INSERT INTO request_audit_files (
 	requested_model, upstream_model, is_stream, status_code, complete, completion_reason,
 	schema_version, file_path, storage_node_id, storage_volume_id, file_size, sha256, created_at, node_id, node_name, node_ip) VALUES `
 
-const requestAuditFileConflictUpdateSQL = ` ON CONFLICT (storage_node_id, storage_volume_id, file_path) DO UPDATE SET
+const requestAuditFileConflictUpdateSQL = ` ON CONFLICT (file_path) DO UPDATE SET
 	request_id=EXCLUDED.request_id, session_id=EXCLUDED.session_id, session_source=EXCLUDED.session_source, user_id=EXCLUDED.user_id,
 	api_key_id=EXCLUDED.api_key_id, group_id=EXCLUDED.group_id, account_id=EXCLUDED.account_id,
 	protocol=EXCLUDED.protocol, endpoint=EXCLUDED.endpoint, requested_model=EXCLUDED.requested_model,
@@ -115,15 +115,10 @@ func (r *requestAuditFileRepository) UpsertBatch(ctx context.Context, items []re
 }
 
 func deduplicateRequestAuditFiles(items []requestaudit.FileIndex) []requestaudit.FileIndex {
-	type storagePath struct {
-		storageNodeID string
-		storageVolumeID string
-		filePath      string
-	}
-	seen := make(map[storagePath]struct{}, len(items))
+	seen := make(map[string]struct{}, len(items))
 	result := make([]requestaudit.FileIndex, 0, len(items))
 	for index := len(items) - 1; index >= 0; index-- {
-		key := storagePath{storageNodeID: items[index].StorageNodeID, storageVolumeID: items[index].StorageVolumeID, filePath: items[index].FilePath}
+		key := items[index].FilePath
 		if _, exists := seen[key]; exists {
 			continue
 		}
@@ -587,6 +582,12 @@ func scanRequestAuditFiles(rows *sql.Rows) ([]requestaudit.FileIndex, error) {
 			&item.IsStream, &item.StatusCode, &item.Complete, &item.CompletionReason, &item.SchemaVersion,
 			&item.FilePath, &item.StorageNodeID, &item.StorageVolumeID, &item.FileSize, &item.SHA256, &item.CreatedAt, &item.NodeID, &item.NodeName, &item.NodeIP); err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(item.StorageNodeID) == "" {
+			item.StorageNodeID = strings.TrimSpace(item.NodeID)
+		}
+		if strings.TrimSpace(item.StorageVolumeID) == "" {
+			item.StorageVolumeID = "default"
 		}
 		if groupID.Valid {
 			value := groupID.Int64

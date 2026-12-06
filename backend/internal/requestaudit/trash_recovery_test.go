@@ -39,11 +39,11 @@ func TestManagerDeleteFilesDoesNotDeleteIndexesWhenDirectorySyncFails(t *testing
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
 	require.NoError(t, os.WriteFile(path, []byte("payload"), 0o640))
 	repo := &trashLookupRepository{}
-	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{RootDir: root}}, nil, repo)
+	manager := NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{RootDir: root, NodeID: "test-node"}}, nil, repo)
 	directorySyncErr := errors.New("directory sync unavailable")
 	manager.syncDirectory = func(string) error { return directorySyncErr }
 
-	_, err := manager.DeleteFiles(context.Background(), []FileIndex{{ID: 7, FilePath: relative}})
+	_, err := manager.DeleteFiles(context.Background(), []FileIndex{{ID: 7, NodeID: "test-node", FilePath: relative}})
 
 	require.ErrorIs(t, err, directorySyncErr)
 	require.False(t, repo.deleted)

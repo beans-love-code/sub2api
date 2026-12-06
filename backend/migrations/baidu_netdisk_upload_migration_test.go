@@ -97,14 +97,11 @@ func TestRequestAuditUploadSourceStorageMigrationContract(t *testing.T) {
 	for _, fragment := range []string{
 		"add column if not exists source_storage_node_id varchar(191) not null default ''",
 		"add column if not exists source_storage_volume_id varchar(191) not null default ''",
-		"update request_audit_upload_items as item",
-		"from request_audit_files as source",
-		"nullif(source.storage_node_id, '')",
-		"nullif(source.storage_volume_id, '')",
-		"item.source_audit_file_id = source.id",
 	} {
 		require.Contains(t, sql, fragment)
 	}
+	require.NotContains(t, sql, "update request_audit_upload_items")
+	require.NotContains(t, sql, "from request_audit_files")
 }
 
 func TestRequestAuditUploadRoutingMigrationContract(t *testing.T) {
