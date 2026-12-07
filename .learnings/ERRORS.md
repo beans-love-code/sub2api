@@ -3447,3 +3447,127 @@ rg: internal/repository: No such file or directory
 - **Notes**: 已改用 `backend/` 工作目录重新读取；随后一次混合前后端搜索又沿用 backend workdir，后续跨模块命令必须拆分。`.learnings/` 保持未暂存。
 
 ---
+
+## [ERR-20261206-BACKEND-PATH-PREFIX]
+
+**Logged**: 2026-12-06T23:30:00+08:00
+**Priority**: low
+**Status**: resolved
+**Area**: workflow
+
+### Summary
+在 `backend/` 工作目录下仍使用仓库根目录路径前缀，导致格式化命令找不到文件。
+
+### Error
+```text
+stat backend/internal/config/config.go: no such file or directory
+```
+
+### Context
+- 命令因工作目录已是 `backend/`，重复添加 `backend/` 前缀。
+- 格式化命令未执行任何文件修改；随后用模块内相对路径重跑并通过。
+
+### Suggested Fix
+Go 命令使用 `backend/` 工作目录时，传递 `internal/...` 路径；跨模块命令在仓库根目录运行。
+
+### Metadata
+- Reproducible: yes
+- Related Files: backend/internal/config/config.go
+- Tags: paths, workdir, backend
+
+### Resolution
+- **Resolved**: 2026-12-06T23:30:00+08:00
+- **Notes**: 已在正确的模块工作目录下运行 gofmt 与定向测试。
+
+---
+
+## [ERR-20261206-DOCKER-BUILDX-CONTEXT]
+
+**Logged**: 2026-12-06T23:45:00+08:00
+**Priority**: low
+**Status**: resolved
+**Area**: infra
+
+### Summary
+本机 Docker Buildx 指定默认 builder 时与当前 Docker context 不匹配。
+
+### Error
+```text
+ERROR: use `docker --context=default buildx` to switch to context "default"
+```
+
+### Context
+- 在当前 desktop-linux context 中显式指定了 `--builder default`。
+- Buildx 已有当前激活的 `desktop-linux` builder，可直接使用该 builder 重试。
+
+### Suggested Fix
+确认 `docker context show` 与 `docker buildx ls` 后，使用当前 context 的激活 builder。
+
+### Metadata
+- Reproducible: yes
+- Related Files: Dockerfile
+- Tags: docker, buildx, context
+
+### Resolution
+- **Resolved**: 2026-12-06T23:45:00+08:00
+- **Notes**: 切换到 `desktop-linux` builder 后继续构建。
+
+---
+
+## [ERR-20261207-LOCAL-DOCKER-BUILD-TARGET]
+
+**Logged**: 2026-12-07T05:48:06+08:00
+**Priority**: medium
+**Status**: resolved
+**Area**: infra
+
+### Summary
+远端部署任务中，首次 Docker 构建命令误在本机 Docker 执行。
+
+### Error
+```text
+本机 Docker Buildx 请求 Docker Hub 超时；构建未完成，也没有触碰服务器。
+```
+
+### Context
+- 命令设置了本地仓库工作目录，但遗漏了通过 SSH 在目标服务器执行构建。
+- 发现后立即停止本机构建，并确认两台服务器状态后改在第二台远端构建。
+
+### Suggested Fix
+远端构建命令必须显式使用 SSH，并在构建命令中切换到目标机上的构建目录；先确认目标主机名再执行部署操作。
+
+### Metadata
+- Reproducible: yes
+- Related Files: Dockerfile
+- Tags: docker, ssh, deployment
+
+### Resolution
+- **Resolved**: 2026-12-07T05:48:06+08:00
+- **Notes**: 已在第二台服务器构建，并将同一镜像部署到两个节点。
+
+---
+
+## [ERR-20261207-SSH-VERIFY-QUOTING]
+
+**Logged**: 2026-12-07T06:22:16+08:00
+**Priority**: low
+**Status**: resolved
+**Area**: infra
+
+### Summary
+SSH 运维校验中的多层引号与目标容器配置假设导致只读命令失败。
+
+### Error
+首次嵌套 SQL 的 SSH 命令发生 shell syntax error；第二台容器实际名为 sub2api-node2；Redis 启动参数需要先解析而非假定参数列表布局。
+
+### Suggested Fix
+SSH 多行脚本使用带引号的 heredoc 分隔本地、远端 shell 与 SQL；校验前读取容器名称，Redis 凭据仅在内存解析且不输出。凭据读取失败时只报告无敏感信息的错误。
+
+### Resolution
+改用 heredoc 后成功持久化并应用 PostgreSQL max_connections=500；数据库约 3 秒恢复接受连接，随后确认两节点及数据库 healthy；只读认证查询确认 Redis maxclients=10000。
+
+### Metadata
+- Reproducible: yes
+- Tags: ssh, shell, verification, deployment
+
+---
