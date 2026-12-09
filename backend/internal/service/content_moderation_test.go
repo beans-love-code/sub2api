@@ -1895,3 +1895,32 @@ func TestContentModerationUpdateConfig_CyberPolicyExcludeFromBanCount(t *testing
 	require.NoError(t, err)
 	require.False(t, view.CyberPolicyExcludeFromBanCount)
 }
+
+func TestContentModerationCyberPolicyEmailSetting(t *testing.T) {
+	settingRepo := &contentModerationTestSettingRepo{values: map[string]string{}}
+	svc := NewContentModerationService(settingRepo, nil, nil, nil, nil, nil, nil, nil)
+
+	view, err := svc.GetConfig(context.Background())
+	require.NoError(t, err)
+	require.False(t, view.CyberPolicyEmailEnabled, "cyber_policy email must be disabled by default")
+
+	enabled := true
+	view, err = svc.UpdateConfig(context.Background(), UpdateContentModerationConfigInput{CyberPolicyEmailEnabled: &enabled})
+	require.NoError(t, err)
+	require.True(t, view.CyberPolicyEmailEnabled)
+	var saved ContentModerationConfig
+	require.NoError(t, json.Unmarshal([]byte(settingRepo.values[SettingKeyContentModerationConfig]), &saved))
+	require.True(t, saved.CyberPolicyEmailEnabled)
+
+	view, err = svc.GetConfig(context.Background())
+	require.NoError(t, err)
+	require.True(t, view.CyberPolicyEmailEnabled)
+
+	disabled := false
+	view, err = svc.UpdateConfig(context.Background(), UpdateContentModerationConfigInput{CyberPolicyEmailEnabled: &disabled})
+	require.NoError(t, err)
+	require.False(t, view.CyberPolicyEmailEnabled)
+	view, err = svc.GetConfig(context.Background())
+	require.NoError(t, err)
+	require.False(t, view.CyberPolicyEmailEnabled)
+}

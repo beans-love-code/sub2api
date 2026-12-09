@@ -109,6 +109,7 @@ const baseConfig = (): ContentModerationConfig => ({
   block_status: 403,
   block_message: '内容审计命中风险规则，请调整输入后重试',
   email_on_hit: true,
+  cyber_policy_email_enabled: false,
   auto_ban_enabled: true,
   ban_threshold: 10,
   violation_window_hours: 720,

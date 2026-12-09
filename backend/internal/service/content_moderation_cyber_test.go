@@ -357,6 +357,31 @@ func TestRecordCyberPolicyEvent_CreateLogBeforeEmail(t *testing.T) {
 		"UpdateLogEmailSent must not be called when no email was sent")
 }
 
+func TestShouldSendCyberPolicyEmail(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		enabled   bool
+		logOnly   bool
+		service   *EmailService
+		recipient string
+		want      bool
+	}{
+		{name: "disabled by default", recipient: "user@example.com", want: false},
+		{name: "enabled with recipient and sender", enabled: true, service: &EmailService{}, recipient: "user@example.com", want: true},
+		{name: "log-only event", enabled: true, logOnly: true, service: &EmailService{}, recipient: "user@example.com", want: false},
+		{name: "missing email service", enabled: true, recipient: "user@example.com", want: false},
+		{name: "missing recipient", enabled: true, service: &EmailService{}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultContentModerationConfig()
+			cfg.CyberPolicyEmailEnabled = tc.enabled
+			input := CyberPolicyRecordInput{LogOnly: tc.logOnly}
+			log := &ContentModerationLog{UserEmail: tc.recipient}
+			require.Equal(t, tc.want, shouldSendCyberPolicyEmail(cfg, input, tc.service, log))
+		})
+	}
+}
+
 // banCountArgsTestRepo 在 contentModerationTestRepo 基础上记录
 // CountFlaggedByUserSince 收到的 excludeCyberPolicy 参数，供透传断言。
 type banCountArgsTestRepo struct {

@@ -146,31 +146,32 @@ type ContentModerationConfig struct {
 	BaseURL  string                         `json:"base_url"`
 	Model    string                         `json:"model"`
 	// ProxyID 指定审计请求使用的代理服务器（IP管理-代理服务器），nil 表示直连。
-	ProxyID              *int64                       `json:"proxy_id,omitempty"`
-	APIKey               string                       `json:"api_key,omitempty"`
-	APIKeys              []string                     `json:"api_keys,omitempty"`
-	TimeoutMS            int                          `json:"timeout_ms"`
-	SampleRate           int                          `json:"sample_rate"`
-	AllGroups            bool                         `json:"all_groups"`
-	GroupIDs             []int64                      `json:"group_ids"`
-	ExcludedAccountIDs   []int64                      `json:"excluded_account_ids,omitempty"`
-	RecordNonHits        bool                         `json:"record_non_hits"`
-	Thresholds           map[string]float64           `json:"thresholds"`
-	WorkerCount          int                          `json:"worker_count"`
-	QueueSize            int                          `json:"queue_size"`
-	BlockStatus          int                          `json:"block_status"`
-	BlockMessage         string                       `json:"block_message"`
-	EmailOnHit           bool                         `json:"email_on_hit"`
-	AutoBanEnabled       bool                         `json:"auto_ban_enabled"`
-	BanThreshold         int                          `json:"ban_threshold"`
-	ViolationWindowHours int                          `json:"violation_window_hours"`
-	RetryCount           int                          `json:"retry_count"`
-	HitRetentionDays     int                          `json:"hit_retention_days"`
-	NonHitRetentionDays  int                          `json:"non_hit_retention_days"`
-	PreHashCheckEnabled  bool                         `json:"pre_hash_check_enabled"`
-	BlockedKeywords      []string                     `json:"blocked_keywords"`
-	KeywordBlockingMode  string                       `json:"keyword_blocking_mode"`
-	ModelFilter          ContentModerationModelFilter `json:"model_filter"`
+	ProxyID                 *int64                       `json:"proxy_id,omitempty"`
+	APIKey                  string                       `json:"api_key,omitempty"`
+	APIKeys                 []string                     `json:"api_keys,omitempty"`
+	TimeoutMS               int                          `json:"timeout_ms"`
+	SampleRate              int                          `json:"sample_rate"`
+	AllGroups               bool                         `json:"all_groups"`
+	GroupIDs                []int64                      `json:"group_ids"`
+	ExcludedAccountIDs      []int64                      `json:"excluded_account_ids,omitempty"`
+	RecordNonHits           bool                         `json:"record_non_hits"`
+	Thresholds              map[string]float64           `json:"thresholds"`
+	WorkerCount             int                          `json:"worker_count"`
+	QueueSize               int                          `json:"queue_size"`
+	BlockStatus             int                          `json:"block_status"`
+	BlockMessage            string                       `json:"block_message"`
+	EmailOnHit              bool                         `json:"email_on_hit"`
+	CyberPolicyEmailEnabled bool                         `json:"cyber_policy_email_enabled"`
+	AutoBanEnabled          bool                         `json:"auto_ban_enabled"`
+	BanThreshold            int                          `json:"ban_threshold"`
+	ViolationWindowHours    int                          `json:"violation_window_hours"`
+	RetryCount              int                          `json:"retry_count"`
+	HitRetentionDays        int                          `json:"hit_retention_days"`
+	NonHitRetentionDays     int                          `json:"non_hit_retention_days"`
+	PreHashCheckEnabled     bool                         `json:"pre_hash_check_enabled"`
+	BlockedKeywords         []string                     `json:"blocked_keywords"`
+	KeywordBlockingMode     string                       `json:"keyword_blocking_mode"`
+	ModelFilter             ContentModerationModelFilter `json:"model_filter"`
 	// CyberPolicyExcludeFromBanCount 为 true 时，cyber_policy 命中不参与自动封号计数：
 	// 当次不判定封号，且历史 cyber 行在 CountFlaggedByUserSince 中被排除。
 	// 默认 false（计入，与历史行为一致；旧配置 JSON 无此字段时反序列化为 false）。
@@ -203,6 +204,7 @@ type ContentModerationConfigView struct {
 	BlockStatus                    int                                     `json:"block_status"`
 	BlockMessage                   string                                  `json:"block_message"`
 	EmailOnHit                     bool                                    `json:"email_on_hit"`
+	CyberPolicyEmailEnabled        bool                                    `json:"cyber_policy_email_enabled"`
 	AutoBanEnabled                 bool                                    `json:"auto_ban_enabled"`
 	BanThreshold                   int                                     `json:"ban_threshold"`
 	ViolationWindowHours           int                                     `json:"violation_window_hours"`
@@ -301,6 +303,7 @@ type UpdateContentModerationConfigInput struct {
 	BlockStatus                    *int                          `json:"block_status"`
 	BlockMessage                   *string                       `json:"block_message"`
 	EmailOnHit                     *bool                         `json:"email_on_hit"`
+	CyberPolicyEmailEnabled        *bool                         `json:"cyber_policy_email_enabled"`
 	AutoBanEnabled                 *bool                         `json:"auto_ban_enabled"`
 	BanThreshold                   *int                          `json:"ban_threshold"`
 	ViolationWindowHours           *int                          `json:"violation_window_hours"`
@@ -725,6 +728,9 @@ func (s *ContentModerationService) UpdateConfig(ctx context.Context, input Updat
 	}
 	if input.EmailOnHit != nil {
 		cfg.EmailOnHit = *input.EmailOnHit
+	}
+	if input.CyberPolicyEmailEnabled != nil {
+		cfg.CyberPolicyEmailEnabled = *input.CyberPolicyEmailEnabled
 	}
 	if input.AutoBanEnabled != nil {
 		cfg.AutoBanEnabled = *input.AutoBanEnabled
@@ -2462,6 +2468,7 @@ func defaultContentModerationConfig() *ContentModerationConfig {
 			Models: []string{},
 		},
 		CyberPolicyExcludeFromBanCount: false,
+		CyberPolicyEmailEnabled:        false,
 	}
 }
 
@@ -2812,6 +2819,7 @@ func (s *ContentModerationService) configView(cfg *ContentModerationConfig) *Con
 		BlockStatus:                    cfg.BlockStatus,
 		BlockMessage:                   cfg.BlockMessage,
 		EmailOnHit:                     cfg.EmailOnHit,
+		CyberPolicyEmailEnabled:        cfg.CyberPolicyEmailEnabled,
 		AutoBanEnabled:                 cfg.AutoBanEnabled,
 		BanThreshold:                   cfg.BanThreshold,
 		ViolationWindowHours:           cfg.ViolationWindowHours,
@@ -3444,7 +3452,7 @@ func (s *ContentModerationService) RecordCyberPolicyEvent(ctx context.Context, i
 		slog.Warn("content_moderation.cyber_create_log_failed", "user_id", in.UserID, "error", err)
 	}
 	emailSent := false
-	if !in.LogOnly && s.emailService != nil && strings.TrimSpace(log.UserEmail) != "" {
+	if shouldSendCyberPolicyEmail(cfg, in, s.emailService, log) {
 		if err := s.sendCyberPolicyEmail(ctx, log); err != nil {
 			slog.Warn("content_moderation.cyber_email_failed", "user_id", in.UserID, "error", err)
 		} else {
@@ -3463,6 +3471,11 @@ func (s *ContentModerationService) RecordCyberPolicyEvent(ctx context.Context, i
 			slog.Warn("content_moderation.cyber_update_email_sent_failed", "log_id", log.ID, "error", err)
 		}
 	}
+}
+
+func shouldSendCyberPolicyEmail(cfg *ContentModerationConfig, in CyberPolicyRecordInput, emailService *EmailService, log *ContentModerationLog) bool {
+	return cfg != nil && cfg.CyberPolicyEmailEnabled && !in.LogOnly &&
+		emailService != nil && log != nil && strings.TrimSpace(log.UserEmail) != ""
 }
 
 func (s *ContentModerationService) sendCyberPolicyEmail(ctx context.Context, log *ContentModerationLog) error {

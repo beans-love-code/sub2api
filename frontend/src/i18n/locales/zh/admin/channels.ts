@@ -385,6 +385,8 @@ export default {
       autoBanHint: '命中次数达到阈值后将禁用用户账号、刷新认证缓存并发送封禁通知邮件。',
       cyberPolicyExcludeBan: 'cyber_policy 不计入封号次数',
       cyberPolicyExcludeBanHint: '开启后，cyber_policy 拦截不再计入自动封号的违规次数：当次不判定封号，历史累计亦排除。风控日志与通知邮件照常。',
+      cyberPolicyEmail: 'cyber_policy 拦截邮件通知',
+      cyberPolicyEmailHint: '关闭后不再向用户发送 cyber_policy 拦截邮件，拦截和风控记录不受影响。',
       violationNotCounted: '未计入封号',
       banThreshold: '封禁触发次数',
       violationWindowHours: '累计窗口（小时）',
