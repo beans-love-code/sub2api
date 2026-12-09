@@ -281,6 +281,12 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  async function loginEmail(tempToken: string, emailCode: string): Promise<LoginResponse> {
+    const response = await authAPI.loginEmail(tempToken, emailCode)
+    if (!isTotp2FARequired(response)) setAuthFromResponse(response)
+    return response
+  }
+
   async function loginWithPasskey(proof?: ActionCaptchaRequestProof): Promise<User> {
     try {
       const response = await passkeyAPI.login(proof)
@@ -505,6 +511,7 @@ export const useAuthStore = defineStore('auth', () => {
     login,
     loginWithPasskey,
     login2FA,
+    loginEmail,
     register,
     setToken,
     logout,

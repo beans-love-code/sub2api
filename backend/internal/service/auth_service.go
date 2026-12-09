@@ -87,6 +87,7 @@ type AuthService struct {
 	defaultSubAssigner    DefaultSubscriptionAssigner
 	userPlatformQuotaRepo UserPlatformQuotaRepository
 	mcpGrantRevoker       MCPGrantRevoker
+	adminLoginEmail       AdminLoginEmailCache
 }
 
 type CaptchaProof struct {
@@ -543,34 +544,41 @@ func (s *AuthService) IsEmailVerifyEnabled(ctx context.Context) bool {
 
 // Login 用户登录，返回JWT token
 func (s *AuthService) Login(ctx context.Context, email, password string) (string, *User, error) {
-	// 查找用户
-	user, err := s.userRepo.GetByEmail(ctx, email)
+	user, err := s.AuthenticatePassword(ctx, email, password)
 	if err != nil {
-		if errors.Is(err, ErrUserNotFound) {
-			return "", nil, ErrInvalidCredentials
-		}
-		// 记录数据库错误但不暴露给用户
-		logger.LegacyPrintf("service.auth", "[Auth] Database error during login: %v", err)
-		return "", nil, ErrServiceUnavailable
+		return "", nil, err
 	}
-
-	// 验证密码
-	if !s.CheckPassword(password, user.PasswordHash) {
-		return "", nil, ErrInvalidCredentials
-	}
-
-	// 检查用户状态
-	if !user.IsActive() {
-		return "", nil, ErrUserNotActive
-	}
-
-	// 生成JWT token
 	token, err := s.GenerateToken(ctx, user)
 	if err != nil {
 		return "", nil, fmt.Errorf("generate token: %w", err)
 	}
-
 	return token, user, nil
+}
+
+// AuthenticatePassword checks the first factor without minting a session.
+func (s *AuthService) AuthenticatePassword(ctx context.Context, email, password string) (*User, error) {
+	// 查找用户
+	user, err := s.userRepo.GetByEmail(ctx, email)
+	if err != nil {
+		if errors.Is(err, ErrUserNotFound) {
+			return nil, ErrInvalidCredentials
+		}
+		// 记录数据库错误但不暴露给用户
+		logger.LegacyPrintf("service.auth", "[Auth] Database error during login: %v", err)
+		return nil, ErrServiceUnavailable
+	}
+
+	// 验证密码
+	if !s.CheckPassword(password, user.PasswordHash) {
+		return nil, ErrInvalidCredentials
+	}
+
+	// 检查用户状态
+	if !user.IsActive() {
+		return nil, ErrUserNotActive
+	}
+
+	return user, nil
 }
 
 // LoginOrRegisterOAuth 用于第三方 OAuth/SSO 登录：
@@ -1437,6 +1445,13 @@ func isReservedEmail(email string) bool {
 // 使用新的access_token_expire_minutes配置项（如果配置了），否则回退到expire_hour。
 // 会话指纹（IP/UA）从 ctx 中提取（由 HTTP 入口中间件注入），缺失时生成不带绑定的 token。
 func (s *AuthService) GenerateToken(ctx context.Context, user *User) (string, error) {
+	if err := s.RequireAdminLoginEmailApproval(ctx, user); err != nil {
+		return "", err
+	}
+	return s.generateStandaloneToken(ctx, user)
+}
+
+func (s *AuthService) generateStandaloneToken(ctx context.Context, user *User) (string, error) {
 	sessionID, err := randomHexString(8)
 	if err != nil {
 		return "", fmt.Errorf("generate session id: %w", err)
@@ -1540,7 +1555,7 @@ func (s *AuthService) RefreshToken(ctx context.Context, oldTokenString string) (
 	}
 
 	// 生成新token
-	return s.GenerateToken(ctx, user)
+	return s.generateStandaloneToken(ctx, user)
 }
 
 // IsPasswordResetEnabled 检查是否启用密码重置功能
@@ -1715,6 +1730,13 @@ type TokenPairWithUser struct {
 // GenerateTokenPair 生成Access Token和Refresh Token对
 // familyID: 可选的Token家族ID，用于Token轮转时保持家族关系
 func (s *AuthService) GenerateTokenPair(ctx context.Context, user *User, familyID string) (*TokenPair, error) {
+	if err := s.RequireAdminLoginEmailApproval(ctx, user); err != nil {
+		return nil, err
+	}
+	return s.generateTokenPair(ctx, user, familyID)
+}
+
+func (s *AuthService) generateTokenPair(ctx context.Context, user *User, familyID string) (*TokenPair, error) {
 	// 检查 refreshTokenCache 是否可用
 	if s.refreshTokenCache == nil {
 		return nil, errors.New("refresh token cache not configured")
@@ -1884,7 +1906,7 @@ func (s *AuthService) RefreshTokenPair(ctx context.Context, refreshToken string)
 	}
 
 	// 生成新的Token对，保持同一个家族ID
-	pair, err := s.GenerateTokenPair(ctx, user, data.FamilyID)
+	pair, err := s.generateTokenPair(ctx, user, data.FamilyID)
 	if err != nil {
 		return nil, err
 	}

@@ -2537,6 +2537,7 @@ export interface TotpVerificationMethod {
 
 export interface TotpLoginResponse {
   requires_2fa: boolean
+  method?: 'email'
   temp_token?: string
   user_email_masked?: string
 }

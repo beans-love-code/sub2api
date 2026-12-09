@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -123,6 +124,10 @@ func respondWithTokenPair(c *gin.Context, authService *service.AuthService, user
 
 	tokenPair, err := authService.GenerateTokenPair(c.Request.Context(), user, "")
 	if err != nil {
+		if errors.Is(err, service.ErrAdminLoginEmailRequired) {
+			response.ErrorFrom(c, err)
+			return
+		}
 		slog.Error("failed to generate token pair", "error", err, "user_id", user.ID)
 		// 回退到只返回Access Token
 		token, tokenErr := authService.GenerateToken(c.Request.Context(), user)
@@ -249,20 +254,40 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
-	token, user, err := h.authService.Login(c.Request.Context(), req.Email, req.Password)
+	user, err := h.authService.AuthenticatePassword(c.Request.Context(), req.Email, req.Password)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
-	_ = token // token 由 authService.Login 返回但此处由 respondWithTokenPair 重新生成
-
 	if err := h.ensureBackendModeAllowsUser(c.Request.Context(), user); err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
-	// Check if TOTP 2FA is enabled for this user
-	if h.totpService != nil && h.settingSvc.IsTotpEnabled(c.Request.Context()) && user.TotpEnabled {
+	middleware2.SetAuditActor(c, user.ID, user.Email)
+	tempToken, err := h.authService.BeginAdminLoginEmail(c.Request.Context(), user, ip.GetTrustedClientIP(c), c.GetHeader("Accept-Language"))
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if tempToken != "" {
+		middleware2.SetAuditExtra(c, map[string]any{"result": "email_verification_required"})
+		response.Success(c, TotpLoginResponse{
+			Requires2FA: true, Method: "email", TempToken: tempToken, UserEmailMasked: service.MaskEmail(user.Email),
+		})
+		return
+	}
+	h.completePasswordLogin(c, user)
+}
+
+func (h *AuthHandler) completePasswordLogin(c *gin.Context, user *service.User) {
+	ctx, err := h.authService.AuthorizeAdminPasswordLogin(c.Request.Context(), user, ip.GetTrustedClientIP(c))
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	c.Request = c.Request.WithContext(ctx)
+	if h.totpService != nil && h.settingSvc.IsTotpEnabled(ctx) && user.TotpEnabled {
 		// Create a temporary login session for 2FA
 		tempToken, err := h.totpService.CreateLoginSession(c.Request.Context(), user.ID, user.Email)
 		if err != nil {
@@ -270,6 +295,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 			return
 		}
 
+		middleware2.SetAuditExtra(c, map[string]any{"result": "totp_required"})
 		response.Success(c, TotpLoginResponse{
 			Requires2FA:     true,
 			TempToken:       tempToken,
@@ -283,9 +309,30 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	h.respondWithTokenPair(c, user)
 }
 
+type adminLoginEmailRequest struct {
+	TempToken string `json:"temp_token" binding:"required,len=64,hexadecimal"`
+	EmailCode string `json:"email_code" binding:"required,len=6,numeric"`
+}
+
+func (h *AuthHandler) LoginEmail(c *gin.Context) {
+	var req adminLoginEmailRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorFrom(c, service.ErrAdminLoginEmailInvalid)
+		return
+	}
+	user, err := h.authService.VerifyAdminLoginEmail(c.Request.Context(), req.TempToken, req.EmailCode, ip.GetTrustedClientIP(c))
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	middleware2.SetAuditActor(c, user.ID, user.Email)
+	h.completePasswordLogin(c, user)
+}
+
 // TotpLoginResponse represents the response when 2FA is required
 type TotpLoginResponse struct {
 	Requires2FA     bool   `json:"requires_2fa"`
+	Method          string `json:"method,omitempty"`
 	TempToken       string `json:"temp_token,omitempty"`
 	UserEmailMasked string `json:"user_email_masked,omitempty"`
 }
@@ -353,6 +400,10 @@ func (h *AuthHandler) Login2FA(c *gin.Context) {
 	}
 
 	if session.PendingOAuthBind != nil {
+		if err := h.authService.RequireAdminLoginEmailApproval(c.Request.Context(), user); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
 		pendingSvc, err := h.pendingIdentityService()
 		if err != nil {
 			response.ErrorFrom(c, err)
@@ -413,9 +464,16 @@ func (h *AuthHandler) Login2FA(c *gin.Context) {
 	_ = h.totpService.DeleteLoginSession(c.Request.Context(), req.TempToken)
 
 	if session.PendingOAuthBind == nil {
-		h.authService.RecordSuccessfulLogin(c.Request.Context(), user.ID)
+		ctx, err := h.authService.AuthorizeAdminPasswordLogin(c.Request.Context(), user, ip.GetTrustedClientIP(c))
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		c.Request = c.Request.WithContext(ctx)
+		h.authService.RecordSuccessfulLogin(ctx, user.ID)
 	}
 
+	middleware2.SetAuditActor(c, user.ID, user.Email)
 	h.respondWithTokenPair(c, user)
 }
 

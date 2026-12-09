@@ -264,6 +264,11 @@ export default {
     emailSuffixNotAllowedWithAllowed: '该邮箱域名不被允许。可用域名：{suffixes}',
     emailSuffixAllowedMore: '等 {count} 项',
     loginSuccess: '登录成功！欢迎回来。',
+    adminLoginEmail: {
+      title: '验证管理员邮箱',
+      hint: '登录 IP 需要验证。请输入已发送到你邮箱的 6 位验证码，5 分钟内有效。',
+      failed: '邮箱验证失败，请重试。验证码过期后请重新登录。'
+    },
     accountCreatedSuccess: '账户创建成功！欢迎使用 {siteName}。',
     reloginRequired: '会话已过期，请重新登录。',
     turnstileExpired: '验证已过期，请重试',

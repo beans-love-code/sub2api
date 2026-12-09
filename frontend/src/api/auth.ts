@@ -146,6 +146,14 @@ export async function login(credentials: LoginRequest): Promise<LoginResponse> {
   return data
 }
 
+export async function loginEmail(tempToken: string, emailCode: string): Promise<LoginResponse> {
+  const { data } = await apiClient.post<LoginResponse>('/auth/login/email', {
+    temp_token: tempToken,
+    email_code: emailCode
+  })
+  return data
+}
+
 /**
  * Complete login with 2FA code
  * @param request - Temp token and TOTP code
@@ -679,6 +687,7 @@ export async function exchangePendingOAuthCompletion(
 }
 
 export const authAPI = {
+  loginEmail,
   login,
   login2FA,
   isTotp2FARequired,

@@ -265,6 +265,11 @@ export default {
       'This email domain is not allowed. Allowed domains: {suffixes}',
     emailSuffixAllowedMore: 'and {count} more',
     loginSuccess: 'Login successful! Welcome back.',
+    adminLoginEmail: {
+      title: 'Verify your administrator email',
+      hint: 'Verify this sign-in IP with the 6-digit code sent to your email. The code expires in 5 minutes.',
+      failed: 'Email verification failed. If the code expired, sign in again.'
+    },
     accountCreatedSuccess: 'Account created successfully! Welcome to {siteName}.',
     reloginRequired: 'Session expired. Please log in again.',
     turnstileExpired: 'Verification expired, please try again',
