@@ -1109,10 +1109,10 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		return out
 	}
 
-	// Hold events only until message_start (or the first content/terminal event
-	// from a provider that omits it). Once a message starts, it cannot be retried.
+	// Until the first content_block_delta the translated prelude is held, so a
+	// failure before any content reaches the client still fails over and the
+	// next attempt starts a fresh message.
 	var held strings.Builder
-	lastDownstreamWrite := time.Now()
 	emit := func(sse string, release bool) error {
 		if !clientOutputStarted && !release {
 			_, _ = held.WriteString(sse)
@@ -1127,7 +1127,6 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			return err
 		}
 		clientOutputStarted = true
-		lastDownstreamWrite = time.Now()
 		return nil
 	}
 	// A failure that does not fail over still shows the client the prelude it
@@ -1135,15 +1134,6 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	releaseHeld := func() {
 		if held.Len() > 0 && !clientDisconnected && emit("", true) == nil {
 			c.Writer.Flush()
-		}
-	}
-
-	// A broken stream that already started is ended with an Anthropic error.
-	writeInterruptedStream := func(message string) {
-		if clientOutputStarted && !clientDisconnected && c.Request.Context().Err() == nil {
-			if emit(buildAnthropicStreamErrorSSE("api_error", message), true) == nil {
-				c.Writer.Flush()
-			}
 		}
 	}
 
@@ -1263,7 +1253,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					)
 					continue
 				}
-				if err := emit(sse, isTerminalEvent || evt.Type == "message_start" || evt.Type == "content_block_delta"); err != nil {
+				if err := emit(sse, isTerminalEvent || evt.Type == "content_block_delta"); err != nil {
 					clientDisconnected = true
 					logger.L().Info("openai messages stream: client disconnected, continuing to drain upstream for billing",
 						zap.String("request_id", requestID),
@@ -1310,8 +1300,19 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		return resultWithUsage(), nil
 	}
 
+	writeInterruptionError := func(readErr error) {
+		if !clientOutputStarted || clientDisconnected || c.Request.Context().Err() != nil {
+			return
+		}
+		if readErr != nil {
+			s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_read_error", "OpenAI messages stream read error")
+		}
+		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream stream interrupted")
+	}
+
 	// handleScanErr logs scanner errors if meaningful.
 	handleScanErr := func(err error) {
+		writeInterruptionError(err)
 		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("openai messages stream: read error",
 				zap.Error(err),
@@ -1332,7 +1333,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			return result, s.newOpenAIStreamFailoverError(c, account, false, requestID, nil, message)
 		}
 		s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_missing_terminal", message)
-		writeInterruptedStream("Upstream stream ended before completing the message")
+		writeInterruptionError(nil)
 		return result, fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
@@ -1364,7 +1365,6 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		}
 		if err := scanner.Err(); err != nil {
 			handleScanErr(err)
-			writeInterruptedStream("Upstream stream ended before completing the message")
 			releaseHeld()
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
 		}
@@ -1424,6 +1424,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	if keepaliveTicker != nil {
 		keepaliveCh = keepaliveTicker.C
 	}
+	lastDataAt := time.Now()
 	var parser openAICompatSSEFrameParser
 
 	for {
@@ -1446,10 +1447,10 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			}
 			if ev.err != nil {
 				handleScanErr(ev.err)
-				writeInterruptedStream("Upstream stream ended before completing the message")
 				releaseHeld()
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", ev.err)
 			}
+			lastDataAt = time.Now()
 			line := ev.line
 			if isOpenAICompatDoneSentinelLine(line) {
 				return missingTerminalErr()
@@ -1475,7 +1476,6 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				zap.String("model", originalModel),
 				zap.Duration("interval", streamInterval),
 			)
-			writeInterruptedStream("Upstream stream timed out")
 			releaseHeld()
 			return resultWithUsage(), fmt.Errorf("stream data interval timeout")
 
@@ -1483,9 +1483,10 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			if clientDisconnected {
 				continue
 			}
-			// Upstream comments and ignored events do not keep the client alive.
-			// Before message_start, pings leave the attempt eligible for failover.
-			if clientOutputStarted && time.Since(lastDownstreamWrite) < keepaliveInterval {
+			// While the prelude is held nothing else reaches the client, so every
+			// tick pings. Account headers stay private and the bytes count as
+			// keepalive: the attempt that finally answers may be another one.
+			if clientOutputStarted && time.Since(lastDataAt) < keepaliveInterval {
 				continue
 			}
 			if clientOutputStarted {

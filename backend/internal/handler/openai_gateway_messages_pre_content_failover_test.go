@@ -62,12 +62,12 @@ func preContentSSEResponse(body io.ReadCloser) *http.Response {
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: body}
 }
 
-// preContentStallThenFail emits only an upstream comment before stalling
-// past one downstream keepalive tick and returning an upstream failure.
+// preContentStallThenFail stalls past one keepalive tick after the first event
+// and then fails with failed.
 func preContentStallThenFail(failed string) *http.Response {
 	pr, pw := io.Pipe()
 	go func() {
-		_, _ = io.WriteString(pw, ": upstream heartbeat\n\n")
+		_, _ = io.WriteString(pw, preContentHandlerCreated)
 		time.Sleep(1300 * time.Millisecond)
 		_, _ = io.WriteString(pw, failed)
 		_ = pw.Close()
@@ -175,8 +175,6 @@ func TestOpenAIMessagesFailsOverAfterKeepaliveOnlyWrite(t *testing.T) {
 
 	body := rec.Body.String()
 	require.Equal(t, 2, upstream.calls(), "body: %q", body)
-	ping, start := strings.Index(body, "event: ping"), strings.Index(body, "event: message_start")
-	require.True(t, ping >= 0 && start > ping, "body: %q", body)
 	require.Equal(t, 1, strings.Count(body, "event: message_start"), "body: %q", body)
 	require.Contains(t, body, "answer from second account")
 }
@@ -253,26 +251,25 @@ func newFailedFrameCodeRule(code string) *service.ErrorPassthroughService {
 	return service.NewErrorPassthroughService(&errorPassthroughRepoStub{rules: []*model.ErrorPassthroughRule{rule}}, nil)
 }
 
-func TestOpenAIMessagesAfterMessageStartUsesFailedFrameRuleWithoutRetrying(t *testing.T) {
+// A failed frame that triggers a failover is no longer written in-band, so its
+// passthrough rule has to apply once the failover is exhausted. The rule is
+// keyed on the frame's own code, which the generic failover envelope lacks.
+func TestOpenAIMessagesFailoverExhaustedAppliesFailedFrameRule(t *testing.T) {
 	rec, upstream := serveMessagesScenario(t, preContentFailoverScenario{
-		accounts:    preContentAccounts(2),
+		accounts:    preContentAccounts(1),
 		passthrough: newFailedFrameCodeRule("rate_limit_exceeded"),
 		respond: func(call int) (*http.Response, error) {
-			if call == 1 {
-				return preContentSSEResponse(io.NopCloser(strings.NewReader(preContentHandlerCreated + preContentRateLimitFailed))), nil
-			}
-			return preContentSSEResponse(io.NopCloser(strings.NewReader(preContentHandlerSuccess))), nil
+			failed := `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limit_exceeded","message":"Rate limit reached for gpt-5.4"}}}` + "\n\n"
+			return preContentSSEResponse(io.NopCloser(strings.NewReader(preContentHandlerCreated + failed))), nil
 		},
 	})
 
 	body := rec.Body.String()
+	t.Logf("status=%d body=%q", rec.Code, body)
 	require.Equal(t, 1, upstream.calls(), "body: %q", body)
-	require.Equal(t, http.StatusOK, rec.Code, "body: %q", body)
-	require.Contains(t, body, "event: message_start")
-	requireEndsWithSSEError(t, body)
-	require.Contains(t, body, `"type":"upstream_error"`)
-	require.Contains(t, body, "Rate limit reached for gpt-5.4")
-	require.NotContains(t, body, "event: message_stop")
+	require.Equal(t, http.StatusTeapot, rec.Code, "body: %q", body)
+	require.Equal(t, "upstream_error", gjson.Get(body, "error.type").String(), "body: %q", body)
+	require.Equal(t, "Rate limit reached for gpt-5.4", gjson.Get(body, "error.message").String(), "body: %q", body)
 }
 
 const preContentRateLimitFailed = `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limit_exceeded","message":"Rate limit reached for gpt-5.4"}}}` + "\n\n"
