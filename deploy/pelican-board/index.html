@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="description" content="查看 Sub2API 各分组的模型巡检结果、SVG 样例和近期记录。">
+  <title>降智检测 · Sub2API</title>
+  <link rel="stylesheet" href="/pelican-test/board.css">
+  <script src="/pelican-test/board.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到巡检看板</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="/">
+        <span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m3 8 9-4.6L21 8l-9 4.6L3 8Zm0 4.1 9 4.6 9-4.6M3 16.2l9 4.6 9-4.6"/></svg></span>
+        <span>Sub2API</span>
+      </a>
+      <nav class="site-nav" aria-label="站点导航">
+        <a href="#admin" id="admin-link" hidden>巡检设置</a>
+        <a href="/dashboard">控制台 <span aria-hidden="true">↗</span></a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap" id="main">
+    <header class="intro">
+      <div>
+        <h1>降智检测 <span>· 模型巡检</span></h1>
+        <p>查看各分组的响应、答题结果和 SVG 生成样例。</p>
+      </div>
+      <div class="intro-meta" id="intro-meta">
+        <span class="schedule-label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2" stroke-linecap="round" stroke-linejoin="round"/></svg>每 <strong id="interval">10</strong> 分钟自动巡检</span>
+        <span>所有时间均为北京时间</span>
+      </div>
+    </header>
+
+    <div id="board-notice" class="notice" role="status" hidden><span id="board-message"></span><button class="button" id="refresh" type="button">重新加载</button></div>
+    <section class="panel empty" id="board-empty" aria-labelledby="empty-title">
+      <div class="empty-icon" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="24" height="20" rx="4"/><path d="M4 12h24m-19 8h4l2-4 3 6 2-3h3"/></svg></div>
+      <h2 id="empty-title">正在加载巡检看板</h2>
+      <p id="empty-description">正在读取分组和最近的巡检记录。</p>
+    </section>
+
+    <div class="board" id="board" hidden>
+      <nav class="group-nav" aria-label="巡检分组">
+        <div class="group-nav-head"><h2>巡检分组</h2><span id="group-count"></span></div>
+        <div class="group-list" id="group-list"></div>
+      </nav>
+
+      <div class="target" id="target">
+        <section class="panel target-panel" aria-labelledby="target-name">
+          <div class="target-header">
+            <div class="target-title">
+              <div class="title-line"><h2 id="target-name"></h2><span class="badge" id="target-status"></span></div>
+              <p id="target-model" class="model-id"></p>
+            </div>
+            <dl class="target-meta">
+              <div><dt>最近巡检</dt><dd id="last-run">—</dd></div>
+              <div><dt>下次自动巡检</dt><dd id="next-run">—</dd></div>
+            </dl>
+          </div>
+
+          <div class="trends">
+            <div class="section-heading trends-heading">
+              <h3>巡检记录</h3>
+              <p id="record-summary"></p>
+            </div>
+            <div id="trends"></div>
+            <div class="timeline-meta">
+              <div class="legend" aria-label="状态图例">
+                <span><i class="dot is-pass"></i>通过 / 生成预览</span>
+                <span><i class="dot is-fail"></i>未通过 / 请求失败</span>
+                <span><i class="dot is-running"></i>进行中</span>
+                <span><i class="dot is-pending"></i>无结果</span>
+              </div>
+              <p id="timeline-labels" hidden>右侧最新</p>
+            </div>
+          </div>
+
+          <div class="gallery" role="region" aria-label="SVG 样例">
+            <div class="gallery-content" id="visuals"></div>
+          </div>
+
+          <section class="candy" aria-labelledby="candy-title">
+            <div class="candy-main">
+              <div class="candy-heading"><h3 id="candy-title">糖果题</h3><span class="badge" id="candy-status"></span></div>
+              <p id="candy-answer"></p>
+              <p id="candy-metrics"></p>
+            </div>
+            <p class="candy-time"><span id="candy-time-label">最近巡检</span> <time id="candy-time"></time></p>
+          </section>
+
+          <p class="board-note">SVG 样例供人工参考；糖果题按答案判定。历史记录对应每次巡检实际经过的分组。</p>
+
+          <details id="run-details" class="run-details" hidden>
+            <summary>查看巡检详情</summary>
+            <div id="run-output" class="run-output"></div>
+          </details>
+        </section>
+      </div>
+    </div>
+
+    <section class="panel admin" id="admin" aria-labelledby="admin-title" hidden>
+      <div class="section-heading admin-heading">
+        <div><h2 id="admin-title">巡检设置</h2><p>巡检费用由所选的站内 API Key 承担。</p></div>
+        <a id="admin-keys-link" href="/keys">管理 API Key <span aria-hidden="true">↗</span></a>
+      </div>
+      <form id="target-form">
+        <fieldset id="target-fields" disabled>
+          <legend class="sr-only">巡检目标</legend>
+          <div class="fields">
+            <label for="admin-group">分组<select id="admin-group" required></select></label>
+            <label for="admin-key">站内 API Key<select id="admin-key" required></select></label>
+            <label for="admin-model">模型<select id="admin-model" required></select></label>
+          </div>
+          <label class="automatic" for="admin-automatic"><input id="admin-automatic" type="checkbox">开启该分组的自动巡检</label>
+        </fieldset>
+        <div class="admin-actions">
+          <button class="button primary" id="admin-save" type="submit" disabled>保存目标</button>
+          <button class="button" id="admin-run" type="button" disabled>立即巡检</button>
+          <button class="button danger" id="admin-delete" type="button" disabled>删除目标</button>
+          <button class="button" id="model-retry" type="button" hidden>重载模型</button>
+        </div>
+        <p class="admin-message" id="admin-message" role="status"></p>
+      </form>
+      <dialog class="confirm-dialog" id="delete-dialog" aria-labelledby="delete-title">
+        <h3 id="delete-title">删除巡检目标</h3>
+        <p id="delete-message"></p>
+        <div class="admin-actions"><button class="button" id="cancel-delete" type="button">取消</button><button class="button danger" id="confirm-delete" type="button">删除目标</button></div>
+      </dialog>
+    </section>
+
+    <footer class="footer"><span>Sub2API</span><span>公开巡检看板</span></footer>
+  </main>
+
+  <template id="visual-template">
+    <div class="visual">
+      <div class="visual-heading">
+        <h3 data-part="name"></h3>
+        <div class="visual-latest"><span data-part="latest-label">最近巡检</span> <time data-part="latest-time"></time><span data-part="latest-status" class="badge" hidden></span></div>
+      </div>
+      <figure class="sample">
+        <div class="sample-stage">
+          <div class="sample-empty" data-part="empty">
+            <div data-part="icon"></div>
+            <p data-part="empty-message">等待模型生成 SVG。</p>
+          </div>
+          <img data-part="image" hidden>
+        </div>
+        <figcaption class="sample-caption">
+          <div><span data-part="label">最新可用样例</span><time data-part="time"></time></div>
+          <div class="sample-metrics"><span data-part="elapsed"></span><span data-part="tokens"></span></div>
+        </figcaption>
+      </figure>
+      <div class="sample-history">
+        <h5>近期样例</h5>
+        <p data-part="thumb-empty">暂无缩略图。</p>
+        <div data-part="thumbs" class="thumbs"></div>
+      </div>
+    </div>
+  </template>
+</body>
+</html>
