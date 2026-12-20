@@ -433,6 +433,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		} else {
 			normalized = next
 		}
+		if hooks != nil {
+			// Each response.create may select a different reasoning mode/model.
+			// Refresh before the relay starts so the matching upstream read window
+			// applies to follow-up turns as well as the initial request.
+			hooks.PersistentMode = IsGPT63PersistentRequest(normalized, upstreamModel)
+		}
 		SetOpsUpstreamModel(c, upstreamModel)
 		if isCodexCLI && codexImageGenerationExplicitToolPolicy == codexImageGenerationExplicitToolPolicyStrip {
 			if stripped, changed, stripErr := stripOpenAIImageGenerationToolsFromRawPayload(normalized); stripErr != nil {
@@ -1193,7 +1199,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}
 		for {
-			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, s.openAIWSReadTimeout())
+			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, s.openAIWSPersistentReadTimeout(hooks != nil && hooks.PersistentMode))
 			if readErr != nil {
 				lease.MarkBroken()
 				return nil, wrapOpenAIWSIngressTurnError(

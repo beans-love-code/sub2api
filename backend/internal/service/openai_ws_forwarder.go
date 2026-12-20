@@ -252,6 +252,7 @@ type OpenAIWSIngressHooks struct {
 	// before channel or account mapping. Ingress modes preserve it for usage
 	// attribution while MapRequestModel determines the upstream model.
 	InitialRequestModel string
+	PersistentMode       bool
 	// InitialTurnStartedAt freezes when the first response.create was accepted.
 	InitialTurnStartedAt time.Time
 	// MaxReasoningEffort limits explicit reasoning effort values for this WS session.
@@ -355,6 +356,16 @@ func (s *OpenAIGatewayService) openAIWSReadTimeout() time.Duration {
 		return time.Duration(s.cfg.Gateway.OpenAIWS.ReadTimeoutSeconds) * time.Second
 	}
 	return 15 * time.Minute
+}
+
+func (s *OpenAIGatewayService) openAIWSPersistentReadTimeout(persistent bool) time.Duration {
+	if persistent {
+		// Persistent Responses may wait for a long reasoning step before the next
+		// upstream event. Keep ordinary reads bounded and rely on cancellation,
+		// the upstream Responses deadline, and the idle stream watchdog instead.
+		return 24 * time.Hour
+	}
+	return s.openAIWSReadTimeout()
 }
 
 func (s *OpenAIGatewayService) openAIWSPassthroughIdleTimeout() time.Duration {

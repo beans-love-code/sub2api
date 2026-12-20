@@ -703,15 +703,24 @@ func ApplyOpenAIReasoningEffortPolicy(body []byte, maxEffort string, mappings []
 	return ApplyReasoningEffortPolicy(body, maxEffort, mappings, overLimit)
 }
 
-// isGPT63PersistentEffort reports Codex CLI's wire value ("disabled") for
-// GPT-6.3 Persistent mode, which runs beyond fixed reasoning ceilings.
+// isGPT63PersistentEffort reports Codex's explicit persistent reasoning level
+// and the older disabled wire spelling for GPT-6.3 Persistent mode.
 func isGPT63PersistentEffort(model, effort string) bool {
-	return openai.GPT63ModelID(model) != "" && strings.EqualFold(strings.TrimSpace(effort), "disabled")
+	if openai.GPT63ModelID(model) == "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "persistent", "disabled":
+		return true
+	default:
+		return false
+	}
 }
 
 // IsGPT63PersistentRequest reports the distinct GPT-6.3 Astra Persistent wire
 // mode. The Responses API beta uses reasoning.experimental.persistent, while
-// Codex clients may represent the selected mode as reasoning.effort=disabled.
+// Codex clients represent the selected mode as reasoning.effort=persistent
+// (and some versions use disabled).
 func IsGPT63PersistentRequest(body []byte, model string) bool {
 	if openai.GPT63ModelID(model) == "" {
 		return false
@@ -728,4 +737,21 @@ func IsGPT63PersistentRequest(body []byte, model string) bool {
 		return true
 	}
 	return false
+}
+
+type openAIGPT63PersistentModeContextKey struct{}
+
+func withOpenAIGPT63PersistentMode(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, openAIGPT63PersistentModeContextKey{}, true)
+}
+
+func hasOpenAIGPT63PersistentMode(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	active, _ := ctx.Value(openAIGPT63PersistentModeContextKey{}).(bool)
+	return active
 }

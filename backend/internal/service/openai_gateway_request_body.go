@@ -2473,6 +2473,24 @@ func normalizeOpenAIServiceTier(raw string) *string {
 	}
 }
 
+// normalizeOpenAIServiceTierForModel returns the wire value accepted by the
+// resolved model. GPT-6.3 exposes the public "fast" tier; the gateway's older
+// priority alias is converted back to fast at this final model-aware boundary.
+func normalizeOpenAIServiceTierForModel(raw, model string) string {
+	value := strings.ToLower(strings.TrimSpace(raw))
+	if openai.GPT63ModelID(model) != "" {
+		switch value {
+		case "fast", "priority", OpenAIFastTierUltrafast:
+			return "fast"
+		default:
+			// GPT-6.3 currently documents fast or the default tier. Remove other
+			// tiers instead of sending a value the upstream model does not accept.
+			return ""
+		}
+	}
+	return normalizedOpenAIServiceTierValue(value)
+}
+
 // ErrInvalidOpenAIServiceTier indicates a request carried a service_tier value
 // that is not a known OpenAI tier. HTTP handlers translate it into a 400
 // invalid_request_error so malformed values are rejected up front instead of
@@ -2730,6 +2748,9 @@ func openAIGroupForcedServiceTier(ctx context.Context, account *Account, model s
 		}
 	}
 	if group.ForceOpenAIFast {
+		if openai.GPT63ModelID(model) != "" {
+			return "fast"
+		}
 		return OpenAIFastTierPriority
 	}
 	return ""
@@ -2766,7 +2787,8 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToBody(ctx context.Context, 
 	rawTier := gjson.GetBytes(body, "service_tier").String()
 	if rawTier == "" {
 		if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, model) {
-			updated, err := sjson.SetBytes(body, "service_tier", OpenAIFastTierPriority)
+			forcedTier := normalizeOpenAIServiceTierForModel(OpenAIFastTierPriority, model)
+			updated, err := sjson.SetBytes(body, "service_tier", forcedTier)
 			if err != nil {
 				return body, fmt.Errorf("force missing service_tier priority on body: %w", err)
 			}
@@ -2775,6 +2797,7 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToBody(ctx context.Context, 
 		return body, nil
 	}
 	normTier := normalizedOpenAIServiceTierValue(rawTier)
+	wireTier := normalizeOpenAIServiceTierForModel(rawTier, model)
 	if normTier == "" {
 		return body, nil
 	}
@@ -2793,17 +2816,25 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToBody(ctx context.Context, 
 		}
 		return trimmed, nil
 	case OpenAIFastPolicyActionForcePriority:
-		updated, err := sjson.SetBytes(body, "service_tier", OpenAIFastTierPriority)
+		forcedTier := normalizeOpenAIServiceTierForModel(OpenAIFastTierPriority, model)
+		updated, err := sjson.SetBytes(body, "service_tier", forcedTier)
 		if err != nil {
 			return body, fmt.Errorf("force service_tier priority on body: %w", err)
 		}
 		return updated, nil
 	default:
-		// pass：把别名（如 "fast"）写回为规范值（"priority"）。
-		if normTier == rawTier {
+		// pass：把输入归一化为该模型接受的 wire value。
+		if wireTier == "" {
+			trimmed, err := sjson.DeleteBytes(body, "service_tier")
+			if err != nil {
+				return body, fmt.Errorf("remove unsupported service_tier for model %s: %w", model, err)
+			}
+			return trimmed, nil
+		}
+		if wireTier == rawTier {
 			return body, nil
 		}
-		updated, err := sjson.SetBytes(body, "service_tier", normTier)
+		updated, err := sjson.SetBytes(body, "service_tier", wireTier)
 		if err != nil {
 			return body, fmt.Errorf("normalize service_tier on pass: %w", err)
 		}
@@ -2920,7 +2951,8 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToWSResponseCreate(
 	rawTier := gjson.GetBytes(frame, "service_tier").String()
 	if rawTier == "" {
 		if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, model) {
-			updated, err := sjson.SetBytes(frame, "service_tier", OpenAIFastTierPriority)
+			forcedTier := normalizeOpenAIServiceTierForModel(OpenAIFastTierPriority, model)
+			updated, err := sjson.SetBytes(frame, "service_tier", forcedTier)
 			if err != nil {
 				return frame, nil, fmt.Errorf("force missing service_tier priority in ws frame: %w", err)
 			}
@@ -2929,6 +2961,7 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToWSResponseCreate(
 		return frame, nil, nil
 	}
 	normTier := normalizedOpenAIServiceTierValue(rawTier)
+	wireTier := normalizeOpenAIServiceTierForModel(rawTier, model)
 	if normTier == "" {
 		return frame, nil, nil
 	}
@@ -2947,16 +2980,24 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToWSResponseCreate(
 		}
 		return trimmed, nil, nil
 	case OpenAIFastPolicyActionForcePriority:
-		updated, err := sjson.SetBytes(frame, "service_tier", OpenAIFastTierPriority)
+		forcedTier := normalizeOpenAIServiceTierForModel(OpenAIFastTierPriority, model)
+		updated, err := sjson.SetBytes(frame, "service_tier", forcedTier)
 		if err != nil {
 			return frame, nil, fmt.Errorf("force service_tier priority in ws frame: %w", err)
 		}
 		return updated, nil, nil
 	default:
-		if normTier == rawTier {
+		if wireTier == "" {
+			trimmed, err := sjson.DeleteBytes(frame, "service_tier")
+			if err != nil {
+				return frame, nil, fmt.Errorf("remove unsupported service_tier for model %s in ws frame: %w", model, err)
+			}
+			return trimmed, nil, nil
+		}
+		if wireTier == rawTier {
 			return frame, nil, nil
 		}
-		updated, err := sjson.SetBytes(frame, "service_tier", normTier)
+		updated, err := sjson.SetBytes(frame, "service_tier", wireTier)
 		if err != nil {
 			return frame, nil, fmt.Errorf("normalize service_tier in ws frame: %w", err)
 		}

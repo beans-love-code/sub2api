@@ -72,10 +72,63 @@ func TestGPT63NormalizesUnsupportedProAndUltrafast(t *testing.T) {
 	require.False(t, gjson.GetBytes(got, "reasoning.mode").Exists())
 }
 
+func TestGPT63PersistentTimeoutsAndFastTier(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	require.Equal(t, 180*time.Second, openAIStreamDataIntervalTimeout(context.Background(), 180))
+	persistentCtx := withOpenAIGPT63PersistentMode(context.Background())
+	require.Equal(t, 0*time.Second, openAIStreamDataIntervalTimeout(persistentCtx, 180))
+	require.Zero(t, openAIRequestFirstOutputTimeout(persistentCtx, 15*time.Minute))
+	require.Equal(t, 15*time.Minute, openAIRequestFirstOutputTimeout(context.Background(), 15*time.Minute))
+	require.Equal(t, 24*time.Hour, persistentAwareWSPassthroughFirstOutputTimeout(15*time.Minute, true))
+	require.Equal(t, 15*time.Minute, persistentAwareWSPassthroughFirstOutputTimeout(15*time.Minute, false))
+
+	for _, raw := range []string{"fast", "priority", "ultrafast"} {
+		require.Equal(t, "fast", normalizeOpenAIServiceTierForModel(raw, model), "tier=%s", raw)
+	}
+	for _, raw := range []string{"flex", "auto", "default", "scale"} {
+		require.Empty(t, normalizeOpenAIServiceTierForModel(raw, model), "tier=%s", raw)
+	}
+
+	body, tier, err := normalizeResponsesBodyServiceTier([]byte(`{"model":"gpt-6.3-astra","service_tier":"fast"}`))
+	require.NoError(t, err)
+	require.Equal(t, "fast", tier)
+	require.Equal(t, "fast", gjson.GetBytes(body, "service_tier").String())
+	body, tier, err = normalizeResponsesBodyServiceTier([]byte(`{"model":"gpt-6.3-astra","service_tier":"priority"}`))
+	require.NoError(t, err)
+	require.Equal(t, "fast", tier)
+	require.Equal(t, "fast", gjson.GetBytes(body, "service_tier").String())
+	responsesReq := &apicompat.ResponsesRequest{Model: model, ServiceTier: "priority"}
+	normalizeResponsesRequestServiceTier(responsesReq)
+	require.Equal(t, "fast", responsesReq.ServiceTier)
+
+	svc := &OpenAIGatewayService{}
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	for _, raw := range []string{"fast", "priority", "ultrafast"} {
+		body, err := svc.applyOpenAIFastPolicyToBody(context.Background(), account, model, []byte(fmt.Sprintf(`{"model":%q,"service_tier":%q}`, model, raw)))
+		require.NoError(t, err)
+		require.Equal(t, "fast", gjson.GetBytes(body, "service_tier").String(), "tier=%s", raw)
+
+		frame, blocked, err := svc.applyOpenAIFastPolicyToWSResponseCreate(context.Background(), account, model, []byte(fmt.Sprintf(`{"type":"response.create","model":%q,"service_tier":%q}`, model, raw)))
+		require.NoError(t, err)
+		require.Nil(t, blocked)
+		require.Equal(t, "fast", gjson.GetBytes(frame, "service_tier").String(), "ws tier=%s", raw)
+	}
+
+	forcedCtx := context.WithValue(context.Background(), ctxkey.Group, &Group{
+		ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true, ForceOpenAIFast: true,
+	})
+	require.Equal(t, "fast", openAIGroupForcedServiceTier(forcedCtx, account, model))
+	body, err = svc.applyOpenAIFastPolicyToBody(forcedCtx, account, model, []byte(`{"model":"gpt-6.3-astra"}`))
+	require.NoError(t, err)
+	require.Equal(t, "fast", gjson.GetBytes(body, "service_tier").String())
+}
+
 func TestIsGPT63PersistentRequest(t *testing.T) {
 	for _, body := range []string{
 		`{"model":"gpt-6.3-astra","background":true,"tools":[{"type":"clock"}],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`,
+		`{"model":"gpt-6.3-astra","reasoning":{"effort":"persistent"}}`,
 		`{"model":"gpt-6.3-astra","reasoning":{"effort":"disabled"}}`,
+		`{"model":"gpt-6.3-astra","output_config":{"effort":"persistent"}}`,
 		`{"model":"gpt-6.3-astra","input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`,
 	} {
 		parsedModel := gjson.Get(body, "model").String()
@@ -149,7 +202,16 @@ func TestGPT63IdentityEffortSamplingAndNoUltrafast(t *testing.T) {
 	require.True(t, changed)
 	require.JSONEq(t, `{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}`, string(capped))
 
-	// Codex CLI sends reasoning.effort="disabled" for GPT-6.3 Persistent mode.
+	// Codex CLI advertises reasoning.effort="persistent"; some versions send
+	// "disabled". Both represent the separate mode and bypass fixed ceilings.
+	persistentLevelBody := []byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"persistent"}}`)
+	require.NoError(t, validateGPT61CompatRequest(persistentLevelBody, base))
+	persistentLevelCapped, changed, err := ApplyOpenAIReasoningEffortPolicy(persistentLevelBody, "high", nil, ReasoningEffortOverLimitDeny)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.JSONEq(t, string(persistentLevelBody), string(persistentLevelCapped))
+
+	// Older Codex CLI sends reasoning.effort="disabled" for GPT-6.3 Persistent mode.
 	// Persistent is separate from the fixed-effort group ceiling and must pass unchanged.
 	persistentBody := []byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"disabled"}}`)
 	require.NoError(t, validateGPT61CompatRequest(persistentBody, base))
@@ -320,15 +382,15 @@ func TestGPT63IdentityEffortSamplingAndNoUltrafast(t *testing.T) {
 	require.True(t, changed)
 	require.JSONEq(t, `{"include":["reasoning.encrypted_content"]}`, string(body))
 
-	// GPT-6.3 Astra does not support Ultrafast: ForceOpenAIUltrafast alone must
-	// not inject "ultrafast", and combined with ForceOpenAIFast falls back to "priority".
+	// GPT-6.3 Astra does not support Ultrafast: Ultrafast-only leaves the client
+	// tier alone; combined with ForceOpenAIFast uses its supported "fast" tier.
 	for _, kind := range []string{AccountTypeAPIKey, AccountTypeOAuth} {
 		account := &Account{ID: 1, Platform: PlatformOpenAI, Type: kind}
 		ultraOnly := context.WithValue(context.Background(), ctxkey.Group, &Group{ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true, ForceOpenAIUltrafast: true})
 		require.Empty(t, openAIGroupForcedServiceTier(ultraOnly, account, base))
 
 		ultraAndFast := context.WithValue(context.Background(), ctxkey.Group, &Group{ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true, ForceOpenAIUltrafast: true, ForceOpenAIFast: true})
-		require.Equal(t, OpenAIFastTierPriority, openAIGroupForcedServiceTier(ultraAndFast, account, base))
+		require.Equal(t, "fast", openAIGroupForcedServiceTier(ultraAndFast, account, base))
 	}
 
 	for _, model := range []string{"gpt-6.3", "gpt-6.3-foo", "gpt-6.3-astra-preview", "gpt-6.3-astra-ultra", "gpt-6.3-astra-persistent"} {

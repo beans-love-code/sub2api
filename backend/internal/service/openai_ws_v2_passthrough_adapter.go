@@ -162,7 +162,11 @@ func (m *openAIWSPassthroughUsageMeta) initFromFirstFrame(policyOutput []byte, m
 		return
 	}
 	m.serviceTier.Store(extractOpenAIServiceTierFromBody(policyOutput))
-	m.reasoningEffort.Store(extractOpenAIReasoningEffortFromBody(policyOutput, mappedModel, m.sessionRequestModel))
+	if IsGPT63PersistentRequest(policyOutput, mappedModel) {
+		m.reasoningEffort.Store(nil)
+	} else {
+		m.reasoningEffort.Store(extractOpenAIReasoningEffortFromBody(policyOutput, mappedModel, m.sessionRequestModel))
+	}
 	m.storeTurnModels(m.sessionRequestModel, policyOutput)
 }
 
@@ -198,7 +202,11 @@ func (m *openAIWSPassthroughUsageMeta) updateFromResponseCreate(policyOutput []b
 		return
 	}
 	m.serviceTier.Store(extractOpenAIServiceTierFromBody(policyOutput))
-	m.reasoningEffort.Store(extractOpenAIReasoningEffortFromBody(policyOutput, mappedModel, requestModelForFrame))
+	if IsGPT63PersistentRequest(policyOutput, mappedModel) {
+		m.reasoningEffort.Store(nil)
+	} else {
+		m.reasoningEffort.Store(extractOpenAIReasoningEffortFromBody(policyOutput, mappedModel, requestModelForFrame))
+	}
 	m.storeTurnModels(requestModelForFrame, policyOutput)
 }
 
@@ -277,7 +285,15 @@ type openAIWSPassthroughFirstOutputDeadline struct {
 	startedAt       time.Time
 	requestModel    string
 	reasoningEffort string
+	persistentMode  bool
 	phase           openAIWSPassthroughDeadlinePhase
+}
+
+func persistentAwareWSPassthroughFirstOutputTimeout(timeout time.Duration, persistent bool) time.Duration {
+	if persistent {
+		return 24 * time.Hour
+	}
+	return timeout
 }
 
 type openAIWSPassthroughFirstOutputTimeoutError struct {
@@ -526,7 +542,12 @@ func (c *openAIWSPassthroughFirstOutputFrameConn) armActiveReadDeadline() {
 	if c == nil {
 		return
 	}
-	if c.activeReadTimeout <= 0 {
+	state := c.deadlineState()
+	activeReadTimeout := c.activeReadTimeout
+	if state.deadline.persistentMode {
+		activeReadTimeout = 24 * time.Hour
+	}
+	if activeReadTimeout <= 0 {
 		c.disarmDeadline(0)
 		return
 	}
@@ -534,9 +555,10 @@ func (c *openAIWSPassthroughFirstOutputFrameConn) armActiveReadDeadline() {
 	c.state.generation++
 	c.state.armed = true
 	c.state.deadline = openAIWSPassthroughFirstOutputDeadline{
-		timeout:   c.activeReadTimeout,
-		startedAt: time.Now(),
-		phase:     openAIWSPassthroughDeadlinePhaseActiveRead,
+		timeout:        activeReadTimeout,
+		startedAt:      time.Now(),
+		persistentMode: state.deadline.persistentMode,
+		phase:          openAIWSPassthroughDeadlinePhaseActiveRead,
 	}
 	c.mu.Unlock()
 	c.notifyDeadlineChanged()
@@ -960,11 +982,14 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			if model == "" {
 				model = requestModel
 			}
+			_, upstreamModel := usageMeta.turnModels(model)
+			persistentMode := IsGPT63PersistentRequest(payload, upstreamModel)
 			return openAIWSPassthroughFirstOutputDeadline{
-				timeout:         timeout,
+				timeout:         persistentAwareWSPassthroughFirstOutputTimeout(timeout, persistentMode),
 				startedAt:       time.Now(),
 				requestModel:    model,
 				reasoningEffort: reasoningEffort,
+				persistentMode:  persistentMode,
 			}
 		},
 	}

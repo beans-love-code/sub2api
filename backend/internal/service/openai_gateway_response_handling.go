@@ -50,6 +50,26 @@ type openaiNonStreamingResult struct {
 	searchCount      int
 }
 
+func openAIStreamDataIntervalTimeout(ctx context.Context, configuredSeconds int) time.Duration {
+	if hasOpenAIGPT63PersistentMode(ctx) {
+		// Persistent Responses have their own upstream deadline and can remain
+		// silent while reasoning or waiting on hosted tools. Keep downstream
+		// keepalives and request cancellation, but don't apply the normal idle cap.
+		return 0
+	}
+	if configuredSeconds <= 0 {
+		return 0
+	}
+	return time.Duration(configuredSeconds) * time.Second
+}
+
+func openAIRequestFirstOutputTimeout(ctx context.Context, configured time.Duration) time.Duration {
+	if hasOpenAIGPT63PersistentMode(ctx) {
+		return 0
+	}
+	return configured
+}
+
 func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel string) (*openaiStreamingResult, error) {
 	return s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, mappedModel, "")
 }
@@ -60,8 +80,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 	firstOutputTimeout := time.Duration(0)
-	if account != nil && account.Platform == PlatformOpenAI {
-		firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffort)
+	if account != nil && account.Platform == PlatformOpenAI && !hasOpenAIGPT63PersistentMode(ctx) {
+		firstOutputTimeout = openAIRequestFirstOutputTimeout(ctx, s.openAIFirstOutputTimeout(reasoningEffort))
 	}
 	guardFirstOutput := firstOutputTimeout > 0
 	stageFirstOutput := account != nil && account.Platform == PlatformOpenAI
@@ -177,10 +197,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	}
 	documentScanner := newOpenAISSEJSONDocumentScanner(scanner)
 
-	streamInterval := time.Duration(0)
-	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
+	configuredStreamInterval := 0
+	if s.cfg != nil {
+		configuredStreamInterval = s.cfg.Gateway.StreamDataIntervalTimeout
 	}
+	streamInterval := openAIStreamDataIntervalTimeout(ctx, configuredStreamInterval)
 	// Grok: always enforce an upstream-read idle so hung SSE bodies fail over
 	// instead of holding the OAuth slot until the client cancels. Prefer the
 	// global gateway setting when set; otherwise apply a Grok-only default.

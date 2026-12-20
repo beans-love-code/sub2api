@@ -125,6 +125,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			body = reasoningBody
 		}
 	}
+	resolvedModel := normalizeOpenAIModelForUpstream(account, account.GetMappedModel(gjson.GetBytes(body, "model").String()))
+	if IsGPT63PersistentRequest(body, resolvedModel) {
+		ctx = withOpenAIGPT63PersistentMode(ctx)
+	}
 	responsesLite := account.IsOpenAI() && isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader))
 	if responsesLite {
 		liteBody, changed, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(body, account)
@@ -760,6 +764,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	if rawTier != "" {
 		if normTier := normalizedOpenAIServiceTierValue(rawTier); normTier != "" {
+			wireTier := normalizeOpenAIServiceTierForModel(rawTier, upstreamModel)
 			action, errMsg := s.evaluateOpenAIFastPolicy(ctx, account, upstreamModel, normTier)
 			switch action {
 			case BetaPolicyActionBlock:
@@ -773,17 +778,20 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			case BetaPolicyActionFilter:
 				markPatchDelete("service_tier")
 			case OpenAIFastPolicyActionForcePriority:
-				if rawTier != OpenAIFastTierPriority {
-					markPatchSet("service_tier", OpenAIFastTierPriority)
+				forcedTier := normalizeOpenAIServiceTierForModel(OpenAIFastTierPriority, upstreamModel)
+				if rawTier != forcedTier {
+					markPatchSet("service_tier", forcedTier)
 				}
 			default:
-				if normTier != rawTier {
-					markPatchSet("service_tier", normTier)
+				if wireTier == "" {
+					markPatchDelete("service_tier")
+				} else if wireTier != rawTier {
+					markPatchSet("service_tier", wireTier)
 				}
 			}
 		}
 	} else if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, upstreamModel) {
-		markPatchSet("service_tier", OpenAIFastTierPriority)
+		markPatchSet("service_tier", normalizeOpenAIServiceTierForModel(OpenAIFastTierPriority, upstreamModel))
 	}
 
 	if account.UsesOpenAICodexProtocol() {
@@ -1128,15 +1136,21 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 
 	reasoningEffort := extractOpenAIReasoningEffortFromView(requestView, upstreamModel, billingModel, originalModel)
+	if hasOpenAIGPT63PersistentMode(ctx) {
+		reasoningEffort = nil
+	}
 	// 国产模型默认 effort 补充：此处 reqModel 已被 mapping 重写为 billingModel。
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, reqModel)
+	if hasOpenAIGPT63PersistentMode(ctx) {
+		reasoningEffort = nil
+	}
 	reasoningEffortValue := ""
 	if reasoningEffort != nil {
 		reasoningEffortValue = *reasoningEffort
 	}
 	firstOutputTimeout := time.Duration(0)
 	if reqStream && account.Platform == PlatformOpenAI {
-		firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffortValue)
+		firstOutputTimeout = openAIRequestFirstOutputTimeout(ctx, s.openAIFirstOutputTimeout(reasoningEffortValue))
 	}
 
 	httpInvalidEncryptedContentRetryTried := false

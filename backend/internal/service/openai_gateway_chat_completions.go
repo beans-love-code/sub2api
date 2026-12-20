@@ -674,7 +674,7 @@ func normalizeResponsesRequestServiceTier(req *apicompat.ResponsesRequest) {
 	if req == nil {
 		return
 	}
-	req.ServiceTier = normalizedOpenAIServiceTierValue(req.ServiceTier)
+	req.ServiceTier = normalizeOpenAIServiceTierForModel(req.ServiceTier, req.Model)
 }
 
 func normalizeResponsesBodyServiceTier(body []byte) ([]byte, string, error) {
@@ -685,7 +685,8 @@ func normalizeResponsesBodyServiceTier(body []byte) ([]byte, string, error) {
 	if rawServiceTier == "" {
 		return body, "", nil
 	}
-	normalizedServiceTier := normalizedOpenAIServiceTierValue(rawServiceTier)
+	model := gjson.GetBytes(body, "model").String()
+	normalizedServiceTier := normalizeOpenAIServiceTierForModel(rawServiceTier, model)
 	if normalizedServiceTier == "" {
 		trimmed, err := sjson.DeleteBytes(body, "service_tier")
 		return trimmed, "", err
