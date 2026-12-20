@@ -539,10 +539,23 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 	if gpt63PersistentOnly && openai.GPT63ModelID(requestModel) == "" {
 		return body, false, nil
 	}
+	if openai.GPT63ModelID(requestModel) != "" && gjson.GetBytes(body, "reasoning.experimental.persistent").IsObject() {
+		// The official Persistent protocol has no fixed reasoning effort. Keep
+		// its experimental configuration and hosted tools independent from the
+		// group's fixed-effort mappings and ceiling.
+		return body, false, nil
+	}
 	deny := hasMax && NormalizeMaxReasoningEffortOverLimit(overLimit) == ReasoningEffortOverLimitDeny
 	canonicalMax := NormalizeMaxReasoningEffort(maxEffort)
 
 	evaluateEffort := func(original string) (string, bool, error) {
+		// GPT-6.3 Persistent is a separate long-running mode, not a fixed
+		// reasoning effort. Codex sends "disabled" while the Responses API
+		// beta sends reasoning.experimental.persistent. Neither spelling should
+		// be rewritten to a fixed group effort ceiling.
+		if isGPT63PersistentEffort(requestModel, original) {
+			return original, false, nil
+		}
 		effective := original
 		if !gpt63PersistentOnly {
 			mappedVal, mapped := mapReasoningEffort(original, mappings, requestModel)
@@ -604,28 +617,10 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 		changed = true
 	}
 
-	// 公开 Responses API 用独立的持久推理配置，降档时不能同时保留该配置和固定档位。
-	const persistentPath = "reasoning.experimental.persistent"
-	if hasMax && openai.GPT63ModelID(requestModel) != "" && gjson.GetBytes(result, persistentPath).IsObject() {
-		if deny {
-			return body, false, &ReasoningEffortOverLimitError{Requested: "persistent", Max: canonicalMax}
-		}
-		updated, err := sjson.DeleteBytes(result, persistentPath)
-		if err != nil {
-			return body, false, err
-		}
-		if len(gjson.GetBytes(updated, "reasoning.experimental").Map()) == 0 {
-			updated, err = sjson.DeleteBytes(updated, "reasoning.experimental")
-			if err != nil {
-				return body, false, err
-			}
-		}
-		result, err = sjson.SetBytes(updated, "reasoning.effort", canonicalMax)
-		if err != nil {
-			return body, false, err
-		}
-		changed = true
-	}
+	// reasoning.experimental.persistent is intentionally independent from the
+	// fixed-effort ceiling. It must remain intact for GPT-6.3 Astra, even when
+	// a group has a max_reasoning_effort policy for low/medium/high/xhigh/max.
+	// The upstream protocol owns its 24h deadline and background lifecycle.
 
 	// Inspect only the active turn. Earlier updates belong to the prompt-cache prefix.
 	if lastIdx, lastEffort := latestResponsesInputEffort(result, recognizedResponsesEffort(requestModel)); lastIdx >= 0 {
@@ -659,9 +654,9 @@ func applyOpenAIWSReasoningEffortPolicy(payload []byte, hooks *OpenAIWSIngressHo
 	return payload, nil
 }
 
-// enforceOpenAIWSGPT63PersistentCeiling enforces max_reasoning_effort on GPT-6.3
-// Persistent mode ("disabled") once the frame's effective model is resolved
-// (after session-model inheritance or channel/account model_mapping).
+// enforceOpenAIWSGPT63PersistentCeiling applies the GPT-6.3 fixed-effort group
+// ceiling after the frame's effective model is resolved. Persistent mode is
+// preserved independently by applyReasoningEffortPolicy.
 func enforceOpenAIWSGPT63PersistentCeiling(payload []byte, model string, hooks *OpenAIWSIngressHooks) ([]byte, error) {
 	normalized, err := normalizeGPT63ResponsesRequest(payload, model)
 	if err != nil {
@@ -681,10 +676,9 @@ func enforceOpenAIWSGPT63PersistentCeiling(payload []byte, model string, hooks *
 	return payload, nil
 }
 
-// enforceOpenAIGPT63PersistentCeilingFromContext enforces the group's
-// max_reasoning_effort ceiling on GPT-6.3 Persistent mode ("disabled") once
-// upstreamModel is resolved (after channel/account model_mapping), without
-// re-applying ReasoningEffortMappings.
+// enforceOpenAIGPT63PersistentCeilingFromContext applies the group's fixed
+// reasoning-effort ceiling after upstreamModel is resolved, without re-applying
+// ReasoningEffortMappings. Persistent mode passes through independently.
 func enforceOpenAIGPT63PersistentCeilingFromContext(ctx context.Context, account *Account, upstreamModel string, body []byte) ([]byte, bool, error) {
 	if account == nil || account.Platform != PlatformOpenAI || openai.GPT63ModelID(upstreamModel) == "" {
 		return body, false, nil
@@ -713,4 +707,25 @@ func ApplyOpenAIReasoningEffortPolicy(body []byte, maxEffort string, mappings []
 // GPT-6.3 Persistent mode, which runs beyond fixed reasoning ceilings.
 func isGPT63PersistentEffort(model, effort string) bool {
 	return openai.GPT63ModelID(model) != "" && strings.EqualFold(strings.TrimSpace(effort), "disabled")
+}
+
+// IsGPT63PersistentRequest reports the distinct GPT-6.3 Astra Persistent wire
+// mode. The Responses API beta uses reasoning.experimental.persistent, while
+// Codex clients may represent the selected mode as reasoning.effort=disabled.
+func IsGPT63PersistentRequest(body []byte, model string) bool {
+	if openai.GPT63ModelID(model) == "" {
+		return false
+	}
+	if gjson.GetBytes(body, "reasoning.experimental.persistent").IsObject() {
+		return true
+	}
+	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
+		if isGPT63PersistentEffort(model, gjson.GetBytes(body, path).String()) {
+			return true
+		}
+	}
+	if _, effort := latestResponsesInputEffort(body, recognizedResponsesEffort(model)); effort != "" && isGPT63PersistentEffort(model, effort) {
+		return true
+	}
+	return false
 }

@@ -21,26 +21,26 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestGPT63PublicPersistentReasoning(t *testing.T) {
 	const model = "gpt-6.3-astra"
-	body := []byte(`{"model":"gpt-6.3-astra","tools":[{"type":"clock"}],"reasoning":{"summary":"auto","experimental":{"persistent":{"deadline":"24h"}}}}`)
-	const capped = `{"model":"gpt-6.3-astra","tools":[{"type":"clock"}],"reasoning":{"summary":"auto","effort":"high"}}`
+	body := []byte(`{"model":"gpt-6.3-astra","background":true,"tools":[{"type":"clock"}],"reasoning":{"summary":"auto","experimental":{"persistent":{"deadline":"24h"}}}}`)
 	unbounded, changed, err := ApplyOpenAIReasoningEffortPolicy(body, "", nil, ReasoningEffortOverLimitDeny)
 	require.NoError(t, err)
 	require.False(t, changed)
 	require.Equal(t, body, unbounded)
 
 	denied, changed, err := ApplyOpenAIReasoningEffortPolicy(body, "max", nil, ReasoningEffortOverLimitDeny)
-	require.True(t, IsReasoningEffortPolicyDenied(err))
+	require.NoError(t, err)
 	require.False(t, changed)
 	require.Equal(t, body, denied)
 
 	result, changed, err := ApplyOpenAIReasoningEffortPolicy(body, "high", nil, ReasoningEffortOverLimitDowngrade)
 	require.NoError(t, err)
-	require.True(t, changed)
-	require.JSONEq(t, capped, string(result))
+	require.False(t, changed)
+	require.Equal(t, body, result)
 	again, changed, err := ApplyOpenAIReasoningEffortPolicy(result, "high", nil, ReasoningEffortOverLimitDowngrade)
 	require.NoError(t, err)
 	require.False(t, changed)
@@ -50,10 +50,38 @@ func TestGPT63PublicPersistentReasoning(t *testing.T) {
 	hooks := &OpenAIWSIngressHooks{MaxReasoningEffort: "high", MaxReasoningEffortOverLimit: ReasoningEffortOverLimitDowngrade}
 	got, err := enforceOpenAIWSGPT63PersistentCeiling(frame, model, hooks)
 	require.NoError(t, err)
-	require.JSONEq(t, `{"type":"response.create","reasoning":{"effort":"high","experimental":{"other":true}}}`, string(got))
+	require.JSONEq(t, string(frame), string(got))
 	unchanged, err := enforceOpenAIWSGPT63PersistentCeiling(frame, "gpt-6.2-astra", hooks)
 	require.NoError(t, err)
 	require.Equal(t, frame, unchanged)
+}
+
+func TestGPT63NormalizesUnsupportedProAndUltrafast(t *testing.T) {
+	body := []byte(`{"model":"gpt-6.3-astra","reasoning":{"mode":"pro","effort":"max"},"service_tier":"ultrafast","input":"long task"}`)
+	got, err := normalizeGPT63ResponsesRequest(body, "gpt-6.3-astra")
+	require.NoError(t, err)
+	require.NotEqual(t, string(body), string(got))
+	require.False(t, gjson.GetBytes(got, "reasoning.mode").Exists())
+	require.Equal(t, "max", gjson.GetBytes(got, "reasoning.effort").String())
+	require.Equal(t, "fast", gjson.GetBytes(got, "service_tier").String())
+
+	unsupportedOnly := []byte(`{"model":"gpt-6.3-astra","reasoning":{"mode":"pro"}}`)
+	got, changed, err := normalizeOpenAIResponsesReasoningMode(unsupportedOnly, "gpt-6.3-astra")
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.False(t, gjson.GetBytes(got, "reasoning.mode").Exists())
+}
+
+func TestIsGPT63PersistentRequest(t *testing.T) {
+	for _, body := range []string{
+		`{"model":"gpt-6.3-astra","background":true,"tools":[{"type":"clock"}],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`,
+		`{"model":"gpt-6.3-astra","reasoning":{"effort":"disabled"}}`,
+		`{"model":"gpt-6.3-astra","input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`,
+	} {
+		parsedModel := gjson.Get(body, "model").String()
+		require.True(t, IsGPT63PersistentRequest([]byte(body), parsedModel), body)
+	}
+	require.False(t, IsGPT63PersistentRequest([]byte(`{"model":"gpt-6.2-astra","reasoning":{"effort":"disabled"}}`), "gpt-6.2-astra"))
 }
 
 func TestGPT63IdentityEffortSamplingAndNoUltrafast(t *testing.T) {
@@ -121,8 +149,8 @@ func TestGPT63IdentityEffortSamplingAndNoUltrafast(t *testing.T) {
 	require.True(t, changed)
 	require.JSONEq(t, `{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}`, string(capped))
 
-	// Codex CLI sends reasoning.effort="disabled" for GPT-6.3 Persistent mode:
-	// allowed when no ceiling is set, downgraded or denied when max_reasoning_effort is configured.
+	// Codex CLI sends reasoning.effort="disabled" for GPT-6.3 Persistent mode.
+	// Persistent is separate from the fixed-effort group ceiling and must pass unchanged.
 	persistentBody := []byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"disabled"}}`)
 	require.NoError(t, validateGPT61CompatRequest(persistentBody, base))
 	unbounded, changed, err := ApplyOpenAIReasoningEffortPolicy(persistentBody, "", nil, ReasoningEffortOverLimitDowngrade)
@@ -132,12 +160,11 @@ func TestGPT63IdentityEffortSamplingAndNoUltrafast(t *testing.T) {
 
 	downgradedPersistent, changed, err := ApplyOpenAIReasoningEffortPolicy(persistentBody, "max", nil, ReasoningEffortOverLimitDowngrade)
 	require.NoError(t, err)
-	require.True(t, changed)
-	require.JSONEq(t, `{"model":"gpt-6.3-astra","reasoning":{"effort":"max"}}`, string(downgradedPersistent))
+	require.False(t, changed)
+	require.Equal(t, persistentBody, downgradedPersistent)
 
 	_, _, err = ApplyOpenAIReasoningEffortPolicy(persistentBody, "high", nil, ReasoningEffortOverLimitDeny)
-	require.Error(t, err)
-	require.True(t, IsReasoningEffortPolicyDenied(err))
+	require.NoError(t, err)
 
 	// Codex CLI mid-session Persistent mode sends input[] configuration_update
 	// with reasoning.effort="disabled" while keeping top-level effort pinned.
@@ -149,12 +176,11 @@ func TestGPT63IdentityEffortSamplingAndNoUltrafast(t *testing.T) {
 
 	downgradedCfg, changed, err := ApplyOpenAIReasoningEffortPolicy(configUpdatePersistent, "high", nil, ReasoningEffortOverLimitDowngrade)
 	require.NoError(t, err)
-	require.True(t, changed)
-	require.JSONEq(t, `{"model":"gpt-6.3-astra","reasoning":{"effort":"low"},"input":[{"role":"user","content":"continue"},{"type":"configuration_update","reasoning":{"effort":"high"}}]}`, string(downgradedCfg))
+	require.False(t, changed)
+	require.Equal(t, configUpdatePersistent, downgradedCfg)
 
 	_, _, err = ApplyOpenAIReasoningEffortPolicy(configUpdatePersistent, "high", nil, ReasoningEffortOverLimitDeny)
-	require.Error(t, err)
-	require.True(t, IsReasoningEffortPolicyDenied(err))
+	require.NoError(t, err)
 
 	// Superseded historical configuration_update entries must neither brick a
 	// compliant turn under deny nor mutate prompt-cache prefixes under downgrade.
@@ -174,17 +200,18 @@ func TestGPT63IdentityEffortSamplingAndNoUltrafast(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, changed)
 
-	// Trailing empty or unrecognized configuration_update values must NOT shadow
-	// an active earlier "disabled" update.
+	// Persistent mode remains separate from fixed-effort policy, including when
+	// the current turn is carried by a configuration_update item.
 	shadowedPersistent := []byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}},{"type":"configuration_update","reasoning":{}},{"type":"configuration_update","reasoning":{"effort":"bogus"}}]}`)
-	_, _, err = ApplyOpenAIReasoningEffortPolicy(shadowedPersistent, "high", nil, ReasoningEffortOverLimitDeny)
-	require.Error(t, err)
-	require.True(t, IsReasoningEffortPolicyDenied(err))
+	allowedShadowed, changed, err := ApplyOpenAIReasoningEffortPolicy(shadowedPersistent, "high", nil, ReasoningEffortOverLimitDeny)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Equal(t, shadowedPersistent, allowedShadowed)
 
 	shadowedDowngraded, changed, err := ApplyOpenAIReasoningEffortPolicy(shadowedPersistent, "high", nil, ReasoningEffortOverLimitDowngrade)
 	require.NoError(t, err)
-	require.True(t, changed)
-	require.JSONEq(t, `{"model":"gpt-6.3-astra","reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"configuration_update","reasoning":{}},{"type":"configuration_update","reasoning":{"effort":"bogus"}}]}`, string(shadowedDowngraded))
+	require.False(t, changed)
+	require.Equal(t, shadowedPersistent, shadowedDowngraded)
 
 	// Post-resolution WS enforcement covers omitted "model" on follow-up turns
 	// and mapped aliases without double-applying mappings.
@@ -196,15 +223,15 @@ func TestGPT63IdentityEffortSamplingAndNoUltrafast(t *testing.T) {
 	}
 	wsDowngraded, err := enforceOpenAIWSGPT63PersistentCeiling(wsOmittedModel, base, wsHooksDowngrade)
 	require.NoError(t, err)
-	require.JSONEq(t, `{"type":"response.create","previous_response_id":"resp_1","reasoning":{"effort":"high"},"input":"keep going"}`, string(wsDowngraded))
+	require.JSONEq(t, string(wsOmittedModel), string(wsDowngraded))
 
 	wsHooksDeny := &OpenAIWSIngressHooks{
 		MaxReasoningEffort:          "high",
 		MaxReasoningEffortOverLimit: ReasoningEffortOverLimitDeny,
 	}
-	_, err = enforceOpenAIWSGPT63PersistentCeiling(wsOmittedModel, base, wsHooksDeny)
-	require.Error(t, err)
-	require.True(t, IsReasoningEffortPolicyDenied(err))
+	wsAllowed, err := enforceOpenAIWSGPT63PersistentCeiling(wsOmittedModel, base, wsHooksDeny)
+	require.NoError(t, err)
+	require.JSONEq(t, string(wsOmittedModel), string(wsAllowed))
 
 	wsNoDoubleMap := []byte(`{"type":"response.create","model":"gpt-6.3-astra","reasoning":{"effort":"low"},"input":"hi"}`)
 	wsUnchanged, err := enforceOpenAIWSGPT63PersistentCeiling(wsNoDoubleMap, base, wsHooksDowngrade)
@@ -225,12 +252,13 @@ func TestGPT63IdentityEffortSamplingAndNoUltrafast(t *testing.T) {
 	mappedAliasBody := []byte(`{"model":"public","reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`)
 	cappedMapped, changed, err := enforceOpenAIGPT63PersistentCeilingFromContext(groupDowngradeCtx, openAIAcct, base, mappedAliasBody)
 	require.NoError(t, err)
-	require.True(t, changed)
-	require.JSONEq(t, `{"model":"public","reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"high"}}]}`, string(cappedMapped))
+	require.False(t, changed)
+	require.Equal(t, mappedAliasBody, cappedMapped)
 
-	_, _, err = enforceOpenAIGPT63PersistentCeilingFromContext(groupDenyCtx, openAIAcct, base, mappedAliasBody)
-	require.Error(t, err)
-	require.True(t, IsReasoningEffortPolicyDenied(err))
+	allowedMapped, changed, err := enforceOpenAIGPT63PersistentCeilingFromContext(groupDenyCtx, openAIAcct, base, mappedAliasBody)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Equal(t, mappedAliasBody, allowedMapped)
 
 	// Non-GPT-6.3 models keep existing "disabled" handling untouched.
 	nonGPT63Body := []byte(`{"model":"gpt-6.2-astra","reasoning":{"effort":"disabled"}}`)
@@ -517,8 +545,8 @@ func TestGPT63MappedAliasPersistentCeilingEnforcedAcrossHTTPFallbacks(t *testing
 		c, _ := gin.CreateTestContext(recorder)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 		_, err := svc.forwardAsRawChatCompletions(denyCtx, c, account, []byte(body), "")
-		require.True(t, IsReasoningEffortPolicyDenied(err))
-		require.Equal(t, http.StatusForbidden, recorder.Code)
+		require.ErrorContains(t, err, "requires an upstream Responses API account")
+		require.Equal(t, http.StatusBadRequest, recorder.Code)
 	})
 
 	t.Run("responses chat fallback deny", func(t *testing.T) {
@@ -527,15 +555,13 @@ func TestGPT63MappedAliasPersistentCeilingEnforcedAcrossHTTPFallbacks(t *testing
 		c, _ := gin.CreateTestContext(recorder)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
 		_, err := svc.forwardResponsesViaRawChatCompletions(denyCtx, c, account, []byte(body), time.Now())
-		require.True(t, IsReasoningEffortPolicyDenied(err))
-		require.Equal(t, http.StatusForbidden, recorder.Code)
+		require.ErrorContains(t, err, "requires an upstream Responses API account")
+		require.Equal(t, http.StatusBadRequest, recorder.Code)
 		require.True(t, IsResponseCommitted(c))
-		var respBody map[string]any
-		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &respBody))
 	})
 
 	t.Run("passthrough deny on channel-mapped GPT-6.3 persistent", func(t *testing.T) {
-		body := []byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`)
+		body := []byte(`{"model":"gpt-6.3-astra","background":true,"tools":[{"type":"clock"}],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"input":"continue"}`)
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(body)))
@@ -544,20 +570,22 @@ func TestGPT63MappedAliasPersistentCeilingEnforcedAcrossHTTPFallbacks(t *testing
 			Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
 			Extra:       map[string]any{"openai_passthrough": true},
 		}
-		_, err := svc.forwardOpenAIPassthrough(denyCtx, c, passthroughAcct, body, body, "public", false, nil, false, time.Now())
-		require.True(t, IsReasoningEffortPolicyDenied(err))
-		require.Equal(t, http.StatusForbidden, recorder.Code)
-		require.True(t, IsResponseCommitted(c))
-		var respBody map[string]any
-		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &respBody))
+		capture := &httpUpstreamRecorder{err: errors.New("captured after policy validation")}
+		passthroughSvc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: capture}
+		_, err := passthroughSvc.forwardOpenAIPassthrough(denyCtx, c, passthroughAcct, body, body, "public", false, nil, false, time.Now())
+		require.Error(t, err)
+		require.NotEmpty(t, capture.lastBody)
+		require.Equal(t, "24h", gjson.GetBytes(capture.lastBody, "reasoning.experimental.persistent.deadline").String())
+		require.Equal(t, "clock", gjson.GetBytes(capture.lastBody, "tools.0.type").String())
+		require.Equal(t, "true", gjson.GetBytes(capture.lastBody, "background").Raw)
 	})
 
-	t.Run("passthrough downgrade rewrites disabled effort before upstream", func(t *testing.T) {
+	t.Run("passthrough preserves persistent mode with a fixed group ceiling", func(t *testing.T) {
 		downgradeCtx := context.WithValue(context.Background(), ctxkey.Group, &Group{
 			ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true,
 			MaxReasoningEffort: "high", MaxReasoningEffortOverLimit: ReasoningEffortOverLimitDowngrade,
 		})
-		body := []byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"disabled"},"input":"hi"}`)
+		body := []byte(`{"model":"gpt-6.3-astra","background":true,"tools":[{"type":"clock"}],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"input":"hi"}`)
 		captured := &httpUpstreamRecorder{err: errors.New("capture passthrough outbound")}
 		passthroughSvc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: captured}
 		recorder := httptest.NewRecorder()
@@ -573,7 +601,10 @@ func TestGPT63MappedAliasPersistentCeilingEnforcedAcrossHTTPFallbacks(t *testing
 		require.NotEmpty(t, captured.lastBody)
 		var outbound map[string]any
 		require.NoError(t, json.Unmarshal(captured.lastBody, &outbound))
-		require.Equal(t, "high", outbound["reasoning"].(map[string]any)["effort"])
+		require.Equal(t, "24h", gjson.GetBytes(captured.lastBody, "reasoning.experimental.persistent.deadline").String())
+		require.Equal(t, "clock", gjson.GetBytes(captured.lastBody, "tools.0.type").String())
+		require.Equal(t, "true", gjson.GetBytes(captured.lastBody, "background").Raw)
+		require.False(t, gjson.GetBytes(captured.lastBody, "reasoning.effort").Exists())
 	})
 
 	t.Run("policy denied writer handles nil gin context and committed SSE stream safely", func(t *testing.T) {

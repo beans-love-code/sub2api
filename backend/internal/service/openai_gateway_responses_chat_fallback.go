@@ -56,6 +56,22 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	}
 	billingModel := resolveOpenAIForwardModel(account, originalModel, "")
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+	if IsGPT63PersistentRequest(body, upstreamModel) {
+		err := fmt.Errorf("GPT-6.3 Astra Persistent mode requires an upstream Responses API account; this account only supports Chat Completions")
+		if s.accountRepo != nil {
+			return nil, &UpstreamFailoverError{
+				StatusCode:        http.StatusBadRequest,
+				Stage:             GatewayFailureStageRequestCompatibility,
+				Scope:             GatewayFailureScopeRequest,
+				Reason:            "openai_responses_persistent_requires_responses",
+				NextAccountAction: NextAccountRetry,
+				ClientStatusCode:  http.StatusBadRequest,
+				ClientMessage:     err.Error(),
+			}
+		}
+		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
+	}
 	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, body); policyErr != nil {
 		if IsReasoningEffortPolicyDenied(policyErr) {
 			writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)

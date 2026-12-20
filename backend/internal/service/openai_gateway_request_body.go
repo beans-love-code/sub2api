@@ -1822,11 +1822,34 @@ func normalizeGPT63ResponsesRequest(body []byte, model string) ([]byte, error) {
 }
 
 func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, error) {
-	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
+	if !openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "" {
 		return body, false, nil
 	}
 	out := body
 	changed := false
+	if openai.GPT63ModelID(model) != "" {
+		// GPT-6.3 Astra does not accept Pro or Ultrafast. Official migration
+		// guidance maps Pro to the default mode and Ultrafast to Fast.
+		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(out, "reasoning.mode").String()), "pro") {
+			updated, err := sjson.DeleteBytes(out, "reasoning.mode")
+			if err != nil {
+				return body, false, fmt.Errorf("remove unsupported GPT-6.3 reasoning.mode: %w", err)
+			}
+			out = updated
+			changed = true
+		}
+		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(out, "service_tier").String()), OpenAIFastTierUltrafast) {
+			updated, err := sjson.SetBytes(out, "service_tier", "fast")
+			if err != nil {
+				return body, false, fmt.Errorf("map unsupported GPT-6.3 Ultrafast to Fast: %w", err)
+			}
+			out = updated
+			changed = true
+		}
+	}
+	if gjson.GetBytes(out, "reasoning.effort").String() == "none" {
+		return out, changed, nil
+	}
 	for _, key := range []string{"temperature", "top_p", "top_logprobs", "logprobs"} {
 		if !gjson.GetBytes(out, key).Exists() {
 			continue
