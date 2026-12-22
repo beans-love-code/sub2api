@@ -281,8 +281,8 @@ func TestRequestAuditHandlerRejectsUnknownRuntimeConfigField(t *testing.T) {
 }
 
 func TestRequestAuditHandlerRejectsUnsafeFilePath(t *testing.T) {
-	repo := &requestAuditHandlerRepositoryStub{item: requestaudit.FileIndex{ID: 1, FilePath: "../outside.json"}}
-	manager := requestaudit.NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{RootDir: t.TempDir()}}, nil, repo)
+	repo := &requestAuditHandlerRepositoryStub{item: requestaudit.FileIndex{ID: 1, NodeID: "local-node", FilePath: "../outside.json"}}
+	manager := requestaudit.NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{NodeID: "local-node", RootDir: t.TempDir()}}, nil, repo)
 	h := NewRequestAuditHandler(manager, repo, nil)
 	c, recorder := newRequestAuditHandlerTestContext(http.MethodGet, "/request-audit/files/1")
 	c.Params = gin.Params{{Key: "id", Value: "1"}}
@@ -299,8 +299,8 @@ func TestRequestAuditHandlerDeleteRemovesFileAndIndex(t *testing.T) {
 	absolutePath := filepath.Join(root, filepath.FromSlash(relativePath))
 	require.NoError(t, os.MkdirAll(filepath.Dir(absolutePath), 0o750))
 	require.NoError(t, os.WriteFile(absolutePath, []byte(`{"schema_version":2}`), 0o640))
-	repo := &requestAuditHandlerRepositoryStub{item: requestaudit.FileIndex{ID: 7, FilePath: relativePath}}
-	manager := requestaudit.NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{RootDir: root}}, nil, repo)
+	repo := &requestAuditHandlerRepositoryStub{item: requestaudit.FileIndex{ID: 7, NodeID: "local-node", FilePath: relativePath}}
+	manager := requestaudit.NewManager(&config.Config{RequestAudit: config.RequestAuditConfig{NodeID: "local-node", RootDir: root}}, nil, repo)
 	h := NewRequestAuditHandler(manager, repo, nil)
 	c, recorder := newRequestAuditHandlerTestContext(http.MethodDelete, "/request-audit/files/7")
 	c.Params = gin.Params{{Key: "id", Value: "7"}}

@@ -117,6 +117,31 @@ func TestLoadDefaultModelsListReadMaxBytes(t *testing.T) {
 	require.Equal(t, DefaultModelsListReadMaxBytes, cfg.Gateway.ModelsListReadMaxBytes)
 }
 
+func TestLoadImageTaskResultTTLSupportsDefaultAndEnvironmentOverride(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, 24*60*60, cfg.ImageTaskResultTTLSeconds)
+	})
+
+	t.Run("configured", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("IMAGE_TASK_RESULT_TTL_SECONDS", "3600")
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, 3600, cfg.ImageTaskResultTTLSeconds)
+	})
+
+	t.Run("non-positive is accepted for service fallback", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("IMAGE_TASK_RESULT_TTL_SECONDS", "0")
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Zero(t, cfg.ImageTaskResultTTLSeconds)
+	})
+}
+
 func TestLoadDefaultMinOutputTokens(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	cfg, err := Load()
@@ -210,175 +235,10 @@ func TestLoadServerTimingConfig(t *testing.T) {
 	})
 }
 
-func TestBaiduNetdiskConfigDoesNotRequireStaticOAuthWhenEnabled(t *testing.T) {
-	resetViperWithJWTSecret(t)
-	viper.Set("baidu_netdisk.enabled", true)
-
-	cfg, err := Load()
-	require.NoError(t, err)
-	require.True(t, cfg.BaiduNetdisk.Enabled)
-}
-
-func TestBaiduNetdiskConfigAllowsLegacyRedirectURIForMigration(t *testing.T) {
-	resetViperWithJWTSecret(t)
-	viper.Set("baidu_netdisk.enabled", true)
-	viper.Set("baidu_netdisk.client_id", "client-id")
-	viper.Set("baidu_netdisk.client_secret", "client-secret")
-	viper.Set("baidu_netdisk.redirect_uri", "https://example.test/callback")
-
-	cfg, err := Load()
-	require.NoError(t, err)
-	require.Equal(t, "https://example.test/callback", cfg.BaiduNetdisk.RedirectURI)
-}
-
-func TestBaiduNetdiskConfigDoesNotRequireEncryptionKeyUntilDatabaseFeatureIsUsed(t *testing.T) {
-	resetViperWithJWTSecret(t)
-	viper.Set("baidu_netdisk.enabled", true)
-	viper.Set("baidu_netdisk.client_id", "client-id")
-	viper.Set("baidu_netdisk.client_secret", "client-secret")
-	viper.Set("baidu_netdisk.redirect_uri", "oob")
-
-	cfg, err := Load()
-	require.NoError(t, err)
-	require.False(t, cfg.Totp.EncryptionKeyConfigured)
-}
-
-func TestBaiduNetdiskConfigLoadsWithManualEncryptionKey(t *testing.T) {
-	resetViperWithJWTSecret(t)
-	viper.Set("baidu_netdisk.enabled", true)
-	viper.Set("baidu_netdisk.client_id", "client-id")
-	viper.Set("baidu_netdisk.client_secret", "client-secret")
-	viper.Set("baidu_netdisk.redirect_uri", "oob")
-	viper.Set("totp.encryption_key", strings.Repeat("42", 32))
-
-	cfg, err := Load()
-	require.NoError(t, err)
-	require.True(t, cfg.BaiduNetdisk.Enabled)
-	require.Equal(t, "oob", cfg.BaiduNetdisk.RedirectURI)
-	require.True(t, cfg.Totp.EncryptionKeyConfigured)
-}
-
-func TestBaiduNetdiskConfigRejectsUnsupportedLegacyPartSize(t *testing.T) {
-	resetViperWithJWTSecret(t)
-	viper.Set("baidu_netdisk.enabled", true)
-	viper.Set("baidu_netdisk.client_id", "client-id")
-	viper.Set("baidu_netdisk.client_secret", "client-secret")
-	viper.Set("baidu_netdisk.redirect_uri", "oob")
-	viper.Set("baidu_netdisk.part_size_bytes", int64(2<<20))
-	viper.Set("totp.encryption_key", strings.Repeat("42", 32))
-
-	_, err := Load()
-	require.ErrorContains(t, err, "must be one of 4194304, 8388608, or 16777216")
-}
-
-func TestBaiduNetdiskConfigAcceptsCompatibleLegacyPartSize(t *testing.T) {
-	resetViperWithJWTSecret(t)
-	viper.Set("baidu_netdisk.enabled", true)
-	viper.Set("baidu_netdisk.client_id", "client-id")
-	viper.Set("baidu_netdisk.client_secret", "client-secret")
-	viper.Set("baidu_netdisk.redirect_uri", "oob")
-	viper.Set("baidu_netdisk.part_size_bytes", int64(8<<20))
-	viper.Set("totp.encryption_key", strings.Repeat("42", 32))
-
-	cfg, err := Load()
-	require.NoError(t, err)
-	require.Equal(t, int64(8<<20), cfg.BaiduNetdisk.PartSizeBytes)
-}
-
-func TestBaiduNetdiskConfigAcceptsBoundedConcurrency(t *testing.T) {
-	resetViperWithJWTSecret(t)
-	viper.Set("baidu_netdisk.account_concurrency", 4)
-	viper.Set("baidu_netdisk.compression_concurrency", 2)
-	viper.Set("baidu_netdisk.upload_buffer_budget_bytes", int64(128<<20))
-	viper.Set("baidu_netdisk.local_archive_max_bytes", int64(4<<30))
-
-	cfg, err := Load()
-	require.NoError(t, err)
-	require.Equal(t, 4, cfg.BaiduNetdisk.AccountConcurrency)
-	require.Equal(t, 2, cfg.BaiduNetdisk.CompressionConcurrency)
-	require.Equal(t, int64(128<<20), cfg.BaiduNetdisk.UploadBufferBudgetBytes)
-	require.Equal(t, int64(4<<30), cfg.BaiduNetdisk.LocalArchiveMaxBytes)
-}
-
-func TestBaiduNetdiskConfigResourceDefaults(t *testing.T) {
-	resetViperWithJWTSecret(t)
-
-	cfg, err := Load()
-	require.NoError(t, err)
-	require.Equal(t, 4, cfg.BaiduNetdisk.AccountConcurrency)
-	require.Equal(t, 2, cfg.BaiduNetdisk.CompressionConcurrency)
-	require.Equal(t, int64(128<<20), cfg.BaiduNetdisk.UploadBufferBudgetBytes)
-	require.Equal(t, int64(4<<30), cfg.BaiduNetdisk.LocalArchiveMaxBytes)
-	require.Equal(t, 100, cfg.BaiduNetdisk.BatchMaxFiles)
-	require.Equal(t, int64(256<<20), cfg.BaiduNetdisk.BatchMaxSourceBytes)
-}
-
-func TestBaiduNetdiskConfigAcceptsResourceLimitBoundaries(t *testing.T) {
-	tests := []struct {
-		name  string
-		key   string
-		value any
-	}{
-		{name: "account concurrency minimum", key: "baidu_netdisk.account_concurrency", value: 1},
-		{name: "account concurrency maximum", key: "baidu_netdisk.account_concurrency", value: 16},
-		{name: "compression concurrency minimum", key: "baidu_netdisk.compression_concurrency", value: 1},
-		{name: "compression concurrency maximum", key: "baidu_netdisk.compression_concurrency", value: 8},
-		{name: "upload buffer budget minimum", key: "baidu_netdisk.upload_buffer_budget_bytes", value: int64(8 << 20)},
-		{name: "upload buffer budget maximum", key: "baidu_netdisk.upload_buffer_budget_bytes", value: int64(4 << 30)},
-		{name: "local archive budget minimum", key: "baidu_netdisk.local_archive_max_bytes", value: int64(256 << 20)},
-		{name: "local archive budget maximum", key: "baidu_netdisk.local_archive_max_bytes", value: int64(1 << 40)},
-		{name: "batch files minimum", key: "baidu_netdisk.batch_max_files", value: 1},
-		{name: "batch files maximum", key: "baidu_netdisk.batch_max_files", value: 100},
-		{name: "batch bytes minimum", key: "baidu_netdisk.batch_max_source_bytes", value: int64(1 << 20)},
-		{name: "batch bytes maximum", key: "baidu_netdisk.batch_max_source_bytes", value: int64(1 << 30)},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resetViperWithJWTSecret(t)
-			viper.Set(tt.key, tt.value)
-
-			_, err := Load()
-			require.NoError(t, err)
-		})
-	}
-}
-
-func TestBaiduNetdiskConfigRejectsResourceLimitsOutsideBounds(t *testing.T) {
-	tests := []struct {
-		name    string
-		key     string
-		value   any
-		wantErr string
-	}{
-		{name: "account concurrency below minimum", key: "baidu_netdisk.account_concurrency", value: 0, wantErr: "baidu_netdisk.account_concurrency must be between 1 and 16"},
-		{name: "account concurrency above maximum", key: "baidu_netdisk.account_concurrency", value: 17, wantErr: "baidu_netdisk.account_concurrency must be between 1 and 16"},
-		{name: "compression concurrency below minimum", key: "baidu_netdisk.compression_concurrency", value: 0, wantErr: "baidu_netdisk.compression_concurrency must be between 1 and 8"},
-		{name: "compression concurrency above maximum", key: "baidu_netdisk.compression_concurrency", value: 9, wantErr: "baidu_netdisk.compression_concurrency must be between 1 and 8"},
-		{name: "upload buffer budget below minimum", key: "baidu_netdisk.upload_buffer_budget_bytes", value: int64(8<<20) - 1, wantErr: "baidu_netdisk.upload_buffer_budget_bytes must be between 8388608 and 4294967296 bytes"},
-		{name: "upload buffer budget above maximum", key: "baidu_netdisk.upload_buffer_budget_bytes", value: int64(4<<30) + 1, wantErr: "baidu_netdisk.upload_buffer_budget_bytes must be between 8388608 and 4294967296 bytes"},
-		{name: "local archive budget below minimum", key: "baidu_netdisk.local_archive_max_bytes", value: int64(256<<20) - 1, wantErr: "baidu_netdisk.local_archive_max_bytes must be between 268435456 and 1099511627776 bytes"},
-		{name: "local archive budget above maximum", key: "baidu_netdisk.local_archive_max_bytes", value: int64(1<<40) + 1, wantErr: "baidu_netdisk.local_archive_max_bytes must be between 268435456 and 1099511627776 bytes"},
-		{name: "batch files below minimum", key: "baidu_netdisk.batch_max_files", value: 0, wantErr: "baidu_netdisk.batch_max_files must be between 1 and 100"},
-		{name: "batch files above maximum", key: "baidu_netdisk.batch_max_files", value: 101, wantErr: "baidu_netdisk.batch_max_files must be between 1 and 100"},
-		{name: "batch bytes below minimum", key: "baidu_netdisk.batch_max_source_bytes", value: int64(1<<20) - 1, wantErr: "baidu_netdisk.batch_max_source_bytes must be between 1048576 and 1073741824 bytes"},
-		{name: "batch bytes above maximum", key: "baidu_netdisk.batch_max_source_bytes", value: int64(1<<30) + 1, wantErr: "baidu_netdisk.batch_max_source_bytes must be between 1048576 and 1073741824 bytes"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resetViperWithJWTSecret(t)
-			viper.Set(tt.key, tt.value)
-
-			_, err := Load()
-			require.ErrorContains(t, err, tt.wantErr)
-		})
-	}
-}
-
 func TestLoadSimpleModeKeyRateLimitEnabledFromEnvironment(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	t.Setenv("SIMPLE_MODE_KEY_RATE_LIMIT_ENABLED", "true")
+
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.True(t, cfg.SimpleModeKeyRateLimitEnabled)
@@ -1162,6 +1022,7 @@ func TestLoadDefaultSecurityToggles(t *testing.T) {
 		"api.kimi.ai",
 		"api.moonshot.ai",
 		"api.moonshot.cn",
+		"api.minimax.cn",
 		"ollama.com",
 		"www.ollama.com",
 	}
@@ -1179,7 +1040,7 @@ func TestLoadDefaultSecurityToggles(t *testing.T) {
 		RequireAllowlist: true,
 		AllowPrivate:     cfg.Security.URLAllowlist.AllowPrivateHosts,
 	}
-	for _, host := range []string{"api.kimi.com", "api.kimi.ai", "ollama.com", "www.ollama.com"} {
+	for _, host := range []string{"api.kimi.com", "api.kimi.ai", "api.minimax.cn", "ollama.com", "www.ollama.com"} {
 		target := "https://" + host + "/coding/v1/usages"
 		normalized, err := urlvalidator.ValidateHTTPSURL(target, opts)
 		require.NoError(t, err)
@@ -3004,4 +2865,116 @@ func TestLoad_DefaultGatewayImageStreamConfig(t *testing.T) {
 	if cfg.Gateway.ImageStreamDataIntervalTimeout <= cfg.Gateway.StreamDataIntervalTimeout {
 		t.Fatalf("image stream timeout = %d, want greater than ordinary stream timeout %d", cfg.Gateway.ImageStreamDataIntervalTimeout, cfg.Gateway.StreamDataIntervalTimeout)
 	}
+}
+
+func TestLoadSimpleModeAutoCreateDefaultGroups(t *testing.T) {
+	for _, loader := range []struct {
+		name string
+		load func() (*Config, error)
+	}{{"Load", Load}, {"LoadForBootstrap", LoadForBootstrap}} {
+		t.Run(loader.name, func(t *testing.T) {
+			for _, tt := range []struct {
+				name  string
+				yaml  string
+				env   string
+				unset bool
+				want  bool
+			}{
+				{name: "unset env uses application default", unset: true, want: true},
+				{name: "empty env uses application default", want: true},
+				{name: "unset env preserves yaml false", unset: true, yaml: "simple_mode:\n  auto_create_default_groups: false\n", want: false},
+				{name: "empty env preserves yaml false", yaml: "simple_mode:\n  auto_create_default_groups: false\n", want: false},
+				{name: "env false overrides yaml true", yaml: "simple_mode:\n  auto_create_default_groups: true\n", env: "false", want: false},
+				{name: "env false without yaml", env: "false", want: false},
+				{name: "env true overrides yaml false", yaml: "simple_mode:\n  auto_create_default_groups: false\n", env: "true", want: true},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					resetViperWithJWTSecret(t)
+					t.Setenv("SIMPLE_MODE_AUTO_CREATE_DEFAULT_GROUPS", tt.env)
+					if tt.unset {
+						require.NoError(t, os.Unsetenv("SIMPLE_MODE_AUTO_CREATE_DEFAULT_GROUPS"))
+					}
+					path := filepath.Join(t.TempDir(), "config.yaml")
+					require.NoError(t, os.WriteFile(path, []byte("run_mode: simple\n"+tt.yaml), 0o600))
+					t.Setenv("CONFIG_FILE", path)
+					cfg, err := loader.load()
+					require.NoError(t, err)
+					require.Equal(t, tt.want, cfg.SimpleMode.AutoCreateDefaultGroups)
+				})
+			}
+		})
+	}
+}
+
+func TestLoadGracefulShutdownAndReloadConfig(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Zero(t, cfg.Server.ShutdownDrainSeconds)
+		require.Equal(t, 5, cfg.Server.ShutdownTimeoutSeconds)
+		require.Equal(t, 600, cfg.Server.GracefulReloadTimeoutSeconds)
+		require.False(t, cfg.Gateway.Scheduling.SkipStartupSlotCleanup)
+	})
+
+	t.Run("environment override", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("SERVER_SHUTDOWN_DRAIN_SECONDS", "10")
+		t.Setenv("SERVER_SHUTDOWN_TIMEOUT_SECONDS", "30")
+		t.Setenv("SERVER_GRACEFUL_RELOAD_TIMEOUT_SECONDS", "900")
+		t.Setenv("GATEWAY_SCHEDULING_SKIP_STARTUP_SLOT_CLEANUP", "true")
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, 10, cfg.Server.ShutdownDrainSeconds)
+		require.Equal(t, 30, cfg.Server.ShutdownTimeoutSeconds)
+		require.Equal(t, 900, cfg.Server.GracefulReloadTimeoutSeconds)
+		require.True(t, cfg.Gateway.Scheduling.SkipStartupSlotCleanup)
+	})
+
+	t.Run("invalid values are rejected", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("SERVER_SHUTDOWN_DRAIN_SECONDS", "-1")
+		_, err := Load()
+		require.ErrorContains(t, err, "server.shutdown_drain_seconds")
+
+		resetViperWithJWTSecret(t)
+		t.Setenv("SERVER_SHUTDOWN_DRAIN_SECONDS", "0")
+		t.Setenv("SERVER_SHUTDOWN_TIMEOUT_SECONDS", "0")
+		_, err = Load()
+		require.ErrorContains(t, err, "server.shutdown_timeout_seconds")
+
+		resetViperWithJWTSecret(t)
+		t.Setenv("SERVER_SHUTDOWN_TIMEOUT_SECONDS", "5")
+		t.Setenv("SERVER_GRACEFUL_RELOAD_TIMEOUT_SECONDS", "0")
+		_, err = Load()
+		require.ErrorContains(t, err, "server.graceful_reload_timeout_seconds")
+	})
+}
+
+func TestGetServerShutdownHardTimeout(t *testing.T) {
+	t.Run("default floor is 30s", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("CONFIG_FILE", filepath.Join(tmpDir, "missing.yaml"))
+		t.Setenv("SERVER_SHUTDOWN_DRAIN_SECONDS", "")
+		t.Setenv("SERVER_SHUTDOWN_TIMEOUT_SECONDS", "")
+		require.Equal(t, 30*time.Second, GetServerShutdownHardTimeout())
+	})
+
+	t.Run("expands from env drain and timeout plus cleanup margin", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("CONFIG_FILE", filepath.Join(tmpDir, "missing.yaml"))
+		t.Setenv("SERVER_SHUTDOWN_DRAIN_SECONDS", "20")
+		t.Setenv("SERVER_SHUTDOWN_TIMEOUT_SECONDS", "45")
+		require.Equal(t, 80*time.Second, GetServerShutdownHardTimeout())
+	})
+
+	t.Run("reads config file settings", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		cfgPath := filepath.Join(tmpDir, "config.yaml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte("server:\n  shutdown_drain_seconds: 15\n  shutdown_timeout_seconds: 30\n"), 0o600))
+		t.Setenv("CONFIG_FILE", cfgPath)
+		t.Setenv("SERVER_SHUTDOWN_DRAIN_SECONDS", "")
+		t.Setenv("SERVER_SHUTDOWN_TIMEOUT_SECONDS", "")
+		require.Equal(t, 60*time.Second, GetServerShutdownHardTimeout())
+	})
 }

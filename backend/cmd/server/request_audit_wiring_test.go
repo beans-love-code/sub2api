@@ -47,7 +47,7 @@ func TestRequestAuditGeneratedApplicationSharesManager(t *testing.T) {
 	manager := bindings["requestaudit.NewManager"]
 	require.NotEmpty(t, manager, "Wire must construct the request audit manager")
 	require.Equal(t, manager, requestAuditExpressionName(applicationAudit), "the started Application manager must be the wired manager")
-	for _, consumer := range []string{"handler.ProvideAdminHandlers", "server.ProvideRouter", "provideCleanup"} {
+	for _, consumer := range []string{"handler.ProvideAdminHandlers", "server.ProvideRouter", "provideAppLifecycle"} {
 		call := calls[consumer]
 		require.NotNil(t, call, "missing production consumer %s", consumer)
 		require.Contains(t, requestAuditArgumentNames(call), manager, "%s must receive the same manager", consumer)
@@ -68,7 +68,7 @@ func TestRequestAuditStartsBeforeServingRequests(t *testing.T) {
 			switch requestAuditExpressionName(call.Fun) {
 			case "app.RequestAudit.Start":
 				start = call.Pos()
-			case "app.Server.ListenAndServe":
+			case "startHTTPServer":
 				serve = call.Pos()
 			}
 		}
