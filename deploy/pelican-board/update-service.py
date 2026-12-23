@@ -38,7 +38,7 @@ def require_idle():
         running = [target.get("group_id") for target in data.get("targets", []) if target.get("running")]
         if running:
             raise RuntimeError(f"巡检仍在运行，未修改服务: {running}")
-        now = datetime.now(timezone.utc) + timedelta(seconds=90)
+        now = datetime.now(timezone.utc) + timedelta(seconds=20)
         due_soon = []
         for target in data.get("targets", []):
             stamp = target.get("next_run_at")
