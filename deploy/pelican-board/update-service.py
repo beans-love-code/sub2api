@@ -207,10 +207,25 @@ def main():
     atomic_write(SOURCE, updated, stat.S_IMODE(SOURCE.stat().st_mode))
     try:
         data = restart_and_check()
-    except Exception:
+    except Exception as deploy_error:
         atomic_write(SOURCE, original, stat.S_IMODE(SOURCE.stat().st_mode))
-        subprocess.run(["systemctl", "restart", SERVICE], check=False, timeout=20)
-        raise
+        subprocess.run(["systemctl", "restart", SERVICE], check=False, timeout=60)
+        rollback_deadline = time.monotonic() + 60
+        rollback_error = None
+        while time.monotonic() < rollback_deadline:
+            try:
+                with urlopen(HEALTH, timeout=2) as response:
+                    if response.status == 200:
+                        data = public_state()
+                        if data.get("interval_minutes") == 10:
+                            raise RuntimeError("部署失败；旧版已恢复并健康") from deploy_error
+                        raise RuntimeError("回滚服务健康，但 API 返回的旧周期不符") from deploy_error
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                rollback_error = exc
+                time.sleep(1)
+        raise RuntimeError(f"部署失败且旧版回滚健康检查未通过: {rollback_error}") from deploy_error
     print(f"updated: interval={data['interval_minutes']} minutes; groups={len(data['targets'])}; backup={backup}")
 
 
