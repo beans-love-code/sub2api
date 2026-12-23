@@ -46,7 +46,7 @@ def run(root, stage, expected_old, mode):
             raise ValueError(f"Unexpected symlink: {entry}")
     payload = {name: (stage / name).read_bytes() for name in ALL_FILES}
     original = (root / "index.html").read_bytes()
-    backup = stage / "index.before.html"
+    backup = stage / f"index.before.{expected_old[:16]}.html"
     html = payload["index.html"]
     names = {}
     for source in ASSETS:
