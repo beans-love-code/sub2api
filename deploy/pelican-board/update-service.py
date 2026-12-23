@@ -16,6 +16,7 @@ SOURCE = Path("/opt/sub2api-pelican/board.py")
 STATE = Path("/var/lib/sub2api-pelican/board.json")
 PUBLIC = "http://127.0.0.1:18743/pelican-test/api/public"
 HEALTH = "http://127.0.0.1:18743/healthz"
+RESTORE_AUTOMATIC_GROUPS = {4, 57, 70, 99, 119}
 
 REPLACEMENT = '''CANDY_PROMPT = (
     "考虑一个由单位正方形组成的 15×15 网格，如果在这个网格上放置一些矩形瓷砖（这些瓷砖的大小可以不同）并使得每块瓷砖的每条边都落在网格线上，且每个单位正方形至多被一块瓷砖覆盖，求至少需要放置多少块瓷砖，才能使网格的每一行和每一列都恰好有一个单位正方形没有被任何瓷砖覆盖。"
@@ -141,6 +142,9 @@ def restart_and_check():
                     data = public_state()
                     if data.get("interval_minutes") != 30:
                         raise RuntimeError("API 未返回 30 分钟巡检周期")
+                    enabled = {target.get("group_id") for target in data.get("targets", []) if target.get("automatic")}
+                    if not RESTORE_AUTOMATIC_GROUPS.issubset(enabled):
+                        raise RuntimeError("原已启用的自动巡检目标没有全部恢复")
                     return data
         except Exception as exc:
             last_error = exc
@@ -226,6 +230,8 @@ def main():
         raise RuntimeError("巡检状态结构不匹配，未修改生产")
     superseded = 0
     for target in state["targets"]:
+        if target.get("group_id") in RESTORE_AUTOMATIC_GROUPS:
+            target["automatic"] = True
         for run in target.get("history", []):
             check = run.get("checks", {}).get("candy")
             if not isinstance(check, dict):
