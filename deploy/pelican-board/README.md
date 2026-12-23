@@ -6,4 +6,4 @@
 
 静态页面发布使用 `publish.py`：先把 board.js、board.css 以带内容散列的新文件名放到现有静态根目录，再原子替换 index.html。旧资源保留，回退时原子恢复旧入口页，不需要重载 Nginx。
 
-题目、判分和巡检周期由入口节点的 `/opt/sub2api-pelican/board.py` 负责，不在静态页面里实现。把 `update-service.py` 复制到入口节点后以 root 运行；它会确认巡检空闲且接下来 90 秒没有到期任务，备份原服务文件，更新题目和 30 分钟周期，再重启服务并检查健康接口。回退文件为 `/opt/sub2api-pelican/board.py.before-tiles-30min`。执行器拒绝在运行中的巡检期间修改服务。
+题目、判分和巡检周期由入口节点的 `/opt/sub2api-pelican/board.py` 负责，不在静态页面里实现。把本目录文件复制到入口节点的 `/tmp/pelican-board-stage-tiles-30m/` 后，以 root 启动 `systemd-run --unit=pelican-tiles-30m-upgrade --collect /bin/bash /tmp/pelican-board-stage-tiles-30m/apply-when-idle.sh`。执行器等到所有巡检完成且下次任务至少 120 秒后，再备份服务文件、更新题目和 30 分钟周期、重启服务并发布静态页面。回退文件为 `/opt/sub2api-pelican/board.py.before-tiles-30min`；静态页面可用 `publish.py rollback` 原子恢复。
