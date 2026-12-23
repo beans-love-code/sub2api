@@ -12,7 +12,7 @@ while (( $(date +%s) < deadline )); do
                 (.running | not)
                 and (((.next_run_at // "9999-01-01T00:00:00Z")
                       | sub("\\.[0-9]+Z$"; "Z")
-                      | fromdateiso8601) > ($now + 45)))
+                      | fromdateiso8601) > ($now + 20)))
         ' >/dev/null; then
         echo "safe window detected at $(date -u +%FT%TZ)"
         old=$(sha256sum /var/www/sub2api-pelican/index.html | cut -d ' ' -f 1)
@@ -21,7 +21,7 @@ while (( $(date +%s) < deadline )); do
         echo "tile benchmark and 30-minute schedule are live"
         exit 0
     fi
-    sleep 15
+    sleep 10
 done
 
 echo "no safe idle window found in two hours; production was left unchanged" >&2
