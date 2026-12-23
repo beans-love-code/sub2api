@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import secrets
 import stat
 import subprocess
 import tempfile
@@ -12,6 +13,7 @@ from urllib.request import urlopen
 
 SERVICE = "sub2api-pelican"
 SOURCE = Path("/opt/sub2api-pelican/board.py")
+STATE = Path("/var/lib/sub2api-pelican/board.json")
 PUBLIC = "http://127.0.0.1:18743/pelican-test/api/public"
 HEALTH = "http://127.0.0.1:18743/healthz"
 
@@ -22,9 +24,10 @@ REPLACEMENT = '''CANDY_PROMPT = (
 CHECKS = {"pelican": PROMPT, "candy": CANDY_PROMPT}
 VISUAL_CHECKS = ("pelican",)'''
 
-CHECK_RESULT_REPLACEMENT = '''def check_result(status="pending", elapsed_ms=None, output_tokens=None, text="", input_tokens=None, cached_tokens=None):
+CHECK_RESULT_REPLACEMENT = '''def check_result(status="pending", elapsed_ms=None, output_tokens=None, text="", input_tokens=None, cached_tokens=None, superseded=False):
     return {"status": status, "elapsed_ms": elapsed_ms, "output_tokens": output_tokens,
-            "input_tokens": input_tokens, "cached_tokens": cached_tokens, "text": text}'''
+            "input_tokens": input_tokens, "cached_tokens": cached_tokens,
+            "superseded": superseded, "text": text}'''
 
 USAGE_REPLACEMENT = '''def valid_usage_count(value):
     return value if type(value) is int and 0 <= value <= 2**31 - 1 else None
@@ -112,6 +115,7 @@ def require_idle():
 
 
 def atomic_write(path, payload, mode):
+    metadata = path.stat()
     fd, temporary = tempfile.mkstemp(prefix=".board-update-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -119,6 +123,7 @@ def atomic_write(path, payload, mode):
             stream.flush()
             os.fsync(stream.fileno())
         os.chmod(temporary, mode)
+        os.chown(temporary, metadata.st_uid, metadata.st_gid)
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
@@ -177,9 +182,15 @@ def transform_source(original):
         raise RuntimeError("无法定位历史记录加载位置")
     updated = updated.replace(old_load, '''input_tokens = result.get("input_tokens")
             cached_tokens = result.get("cached_tokens")
+            superseded = result.get("superseded", False)
+            if type(superseded) is not bool:
+                raise ValueError("invalid superseded marker")
             if any(value is not None and (type(value) is not int or value < 0) for value in (input_tokens, cached_tokens)):
                 raise ValueError("invalid token usage")
-            checks[check] = check_result(status, elapsed, tokens, output, input_tokens, cached_tokens)''')
+            checks[check] = check_result(status, elapsed, tokens, output, input_tokens, cached_tokens, superseded)''')
+    updated = updated.replace('''            if status == "pending":
+                status = "error"''', '''            if status == "pending" and not result.get("superseded", False):
+                status = "error"''')
     compile(updated, str(SOURCE), "exec")
     for required in ("MAX_STATE_BYTES =", "HISTORY_LIMIT =", "STATUSES =", "CANDY_SECONDS =", "INTERVAL_SECONDS = INTERVAL_MINUTES * 60"):
         if required not in updated:
@@ -204,11 +215,32 @@ def main():
     if not backup.exists():
         backup.write_bytes(original)
         os.chmod(backup, stat.S_IMODE(SOURCE.stat().st_mode))
+    state_original = STATE.read_bytes()
+    state_backup = STATE.with_name(f"board.json.before-tiles-30min.{int(time.time())}.{secrets.token_hex(3)}")
+    state_meta = STATE.stat()
+    state_backup.write_bytes(state_original)
+    os.chmod(state_backup, stat.S_IMODE(state_meta.st_mode))
+    os.chown(state_backup, state_meta.st_uid, state_meta.st_gid)
+    state = json.loads(state_original)
+    if state.get("version") != 1 or not isinstance(state.get("targets"), list):
+        raise RuntimeError("巡检状态结构不匹配，未修改生产")
+    superseded = 0
+    for target in state["targets"]:
+        for run in target.get("history", []):
+            check = run.get("checks", {}).get("candy")
+            if not isinstance(check, dict):
+                continue
+            check.update({"status": "pending", "elapsed_ms": None, "output_tokens": None,
+                          "input_tokens": None, "cached_tokens": None, "text": "", "superseded": True})
+            superseded += 1
+    state_payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    atomic_write(STATE, state_payload, stat.S_IMODE(state_meta.st_mode))
     atomic_write(SOURCE, updated, stat.S_IMODE(SOURCE.stat().st_mode))
     try:
         data = restart_and_check()
     except Exception as deploy_error:
         atomic_write(SOURCE, original, stat.S_IMODE(SOURCE.stat().st_mode))
+        atomic_write(STATE, state_original, stat.S_IMODE(state_meta.st_mode))
         subprocess.run(["systemctl", "restart", SERVICE], check=False, timeout=60)
         rollback_deadline = time.monotonic() + 60
         rollback_error = None
@@ -226,7 +258,7 @@ def main():
                 rollback_error = exc
                 time.sleep(1)
         raise RuntimeError(f"部署失败且旧版回滚健康检查未通过: {rollback_error}") from deploy_error
-    print(f"updated: interval={data['interval_minutes']} minutes; groups={len(data['targets'])}; backup={backup}")
+    print(f"updated: interval={data['interval_minutes']} minutes; groups={len(data['targets'])}; superseded legacy candy results={superseded}; source backup={backup}; state backup={state_backup}")
 
 
 if __name__ == "__main__":

@@ -143,6 +143,7 @@
   }
 
   function statusLabel(run, type) {
+    if (run?.checks?.[type]?.superseded) return '旧题记录（不计）';
     const value = checkStatus(run, type);
     if (type === 'candy' && value === 'pass') return '答对';
     if (type === 'candy' && value === 'fail') return '答错';
@@ -374,7 +375,9 @@
     const result = run?.checks?.candy;
     const status = checkStatus(run, 'candy');
     badge($('candy-status'), status, statusLabel(run, 'candy'));
-    $('candy-answer').textContent = result?.text
+    $('candy-answer').textContent = result?.superseded
+      ? '本条记录来自旧糖果题，不计入瓷砖测试结果'
+      : result?.text
       ? `模型回答：${result.text}`
       : status === 'error' ? '本次检测任务执行失败' : status === 'running' ? '正在检测' : '暂无可显示的答案';
     $('candy-metrics').textContent = run
