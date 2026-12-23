@@ -8,8 +8,7 @@
   const fullTime = new Intl.DateTimeFormat('zh-CN', { ...zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const checks = [
     { id: 'pelican', name: '鹈鹕骑车', icon: 'M5 15h14M5 15v4h14v-4M7 13l3-4 3 3 2-2 2 3M15 6h.01M5 4h14v11H5z' },
-    { id: 'creative', name: '自由创作', icon: 'M12 2v6m-3-3h6m4 3v6m-3-3h6M8 10v12m-6-6h12' },
-    { id: 'candy', name: '糖果题', icon: 'm3 12 5-2-1 5-4-3Zm13-3 1-5 4 3-5 2Zm-8 1 6-3 3 6-6 3-3-6Z' }
+    { id: 'candy', name: '瓷砖测试', icon: 'M3 3h8v8H3zM13 3h8v5h-8zM13 10h8v11h-8zM3 13h8v8H3z' }
   ];
   const statusLabels = {
     reference: '参考·正常', pass: '通过', fail: '未通过', error: '请求失败', running: '进行中', pending: '无结果'
@@ -418,7 +417,7 @@
       state.group = initial ? String(initial.group_id) : data.targets.length ? String(data.targets[0].group_id) : null;
       state.selection = null;
     }
-    $('interval').textContent = data.interval_minutes || 10;
+    $('interval').textContent = data.interval_minutes || 30;
     $('board').hidden = !data.targets.length;
     $('board-empty').hidden = Boolean(data.targets.length);
     if (!data.targets.length) {
