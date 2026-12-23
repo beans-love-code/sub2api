@@ -8,12 +8,14 @@
   const fullTime = new Intl.DateTimeFormat('zh-CN', { ...zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const checks = [
     { id: 'pelican', name: '鹈鹕骑车', icon: 'M5 15h14M5 15v4h14v-4M7 13l3-4 3 3 2-2 2 3M15 6h.01M5 4h14v11H5z' },
-    { id: 'candy', name: '瓷砖测试', icon: 'M3 3h8v8H3zM13 3h8v5h-8zM13 10h8v11h-8zM3 13h8v8H3z' }
+    { id: 'tile', name: '瓷砖测试', icon: 'M3 3h8v8H3zM13 3h8v5h-8zM13 10h8v11h-8zM3 13h8v8H3z' },
+    { id: 'candy', name: '糖果测试', icon: 'm3 12 5-2-1 5-4-3Zm13-3 1-5 4 3-5 2Zm-8 1 6-3 3 6-6 3-3-6Z' }
   ];
   const statusLabels = {
     reference: '参考·正常', pass: '通过', fail: '未通过', error: '请求失败', running: '进行中', pending: '无结果'
   };
-  const visualChecks = checks.filter(check => check.id !== 'candy');
+  const quizChecks = new Set(['tile', 'candy']);
+  const visualChecks = checks.filter(check => !quizChecks.has(check.id));
   const state = {
     board: null, boardSignature: '', boardRequest: 0, loading: false, group: null, selection: null,
     previews: new Map(), admin: null, adminRequest: 0, adminBusy: false, modelRequest: 0,
@@ -137,7 +139,7 @@
 
   function checkStatus(run, type) {
     const value = run?.checks?.[type]?.status;
-    if (type !== 'candy' && value === 'pass') return 'reference';
+    if (!quizChecks.has(type) && value === 'pass') return 'reference';
     if (value === 'pending' && run?.started_at && !run.finished_at) return 'running';
     return Object.hasOwn(statusLabels, value) ? value : 'pending';
   }
@@ -145,8 +147,8 @@
   function statusLabel(run, type) {
     if (run?.checks?.[type]?.superseded) return '旧题记录（不计）';
     const value = checkStatus(run, type);
-    if (type === 'candy' && value === 'pass') return '答对';
-    if (type === 'candy' && value === 'fail') return '答错';
+    if (quizChecks.has(type) && value === 'pass') return '答对';
+    if (quizChecks.has(type) && value === 'fail') return '答错';
     return statusLabels[value];
   }
 
@@ -367,24 +369,33 @@
       state.previews.delete(key);
     }
     const run = picked || target.history[0];
+    renderTile(run, Boolean(picked));
     renderCandy(run, Boolean(picked));
     renderDetails(run);
   }
 
-  function renderCandy(run, picked) {
-    const result = run?.checks?.candy;
-    const status = checkStatus(run, 'candy');
-    badge($('candy-status'), status, statusLabel(run, 'candy'));
-    $('candy-answer').textContent = result?.superseded
-      ? '本条记录来自旧糖果题，不计入瓷砖测试结果'
+  function renderQuiz(run, picked, key, title) {
+    const result = run?.checks?.[key];
+    const status = checkStatus(run, key);
+    badge($(`${key}-status`), status, statusLabel(run, key));
+    $(`${key}-answer`).textContent = result?.superseded
+      ? `本条是${title}上线前的记录，不计入本项结果`
       : result?.text
-      ? `模型回答：${result.text}`
-      : status === 'error' ? '本次检测任务执行失败' : status === 'running' ? '正在检测' : '暂无可显示的答案';
-    $('candy-metrics').textContent = run
+        ? `模型回答：${result.text}`
+        : status === 'error' ? '本次检测任务执行失败' : status === 'running' ? '正在检测' : '暂无可显示的答案';
+    $(`${key}-metrics`).textContent = run
       ? `输出 ${metric(result?.output_tokens, 'Token')} · ${cacheRate(result)} · 耗时 ${metric(Number.isFinite(result?.elapsed_ms) ? result.elapsed_ms / 1000 : null, '秒')}`
       : '';
-    $('candy-time-label').textContent = picked ? '所选巡检' : '最近巡检';
-    formatTime($('candy-time'), attemptTime(run), fullTime);
+    $(`${key}-time-label`).textContent = picked ? '所选巡检' : '最近巡检';
+    formatTime($(`${key}-time`), attemptTime(run), fullTime);
+  }
+
+  function renderTile(run, picked) {
+    renderQuiz(run, picked, 'tile', '瓷砖测试');
+  }
+
+  function renderCandy(run, picked) {
+    renderQuiz(run, picked, 'candy', '糖果测试');
   }
 
   function initVisuals() {

@@ -16,9 +16,9 @@ while (( $(date +%s) < deadline )); do
         ' >/dev/null; then
         echo "safe window detected at $(date -u +%FT%TZ)"
         old=$(sha256sum /var/www/sub2api-pelican/index.html | cut -d ' ' -f 1)
-        python3 "$stage/update-service.py"
+        python3 "$stage/add-candy.py"
         python3 "$stage/publish.py" publish "$stage" "$old"
-        echo "tile benchmark and 30-minute schedule are live"
+        echo "tile and candy benchmarks are live"
         exit 0
     fi
     sleep 10

@@ -83,16 +83,25 @@
             <div class="gallery-content" id="visuals"></div>
           </div>
 
+          <section class="candy" aria-labelledby="tile-title">
+            <div class="candy-main">
+              <div class="candy-heading"><h3 id="tile-title">瓷砖测试</h3><span class="badge" id="tile-status"></span></div>
+              <p id="tile-answer"></p>
+              <p id="tile-metrics"></p>
+            </div>
+            <p class="candy-time"><span id="tile-time-label">最近巡检</span> <time id="tile-time"></time></p>
+          </section>
+
           <section class="candy" aria-labelledby="candy-title">
             <div class="candy-main">
-              <div class="candy-heading"><h3 id="candy-title">瓷砖测试</h3><span class="badge" id="candy-status"></span></div>
+              <div class="candy-heading"><h3 id="candy-title">糖果测试</h3><span class="badge" id="candy-status"></span></div>
               <p id="candy-answer"></p>
               <p id="candy-metrics"></p>
             </div>
             <p class="candy-time"><span id="candy-time-label">最近巡检</span> <time id="candy-time"></time></p>
           </section>
 
-          <p class="board-note">SVG 样例供人工参考；瓷砖测试按答案判定。缓存率按缓存读取 Token ÷ 输入 Token 计算；上游未返回缓存用量时显示“—”。历史记录对应每次巡检实际经过的分组。</p>
+          <p class="board-note">SVG 样例供人工参考；瓷砖与糖果测试分别按答案判定。缓存率按缓存读取 Token ÷ 输入 Token 计算；上游未返回缓存用量时显示“—”。历史记录对应每次巡检实际经过的分组。</p>
 
           <details id="run-details" class="run-details" hidden>
             <summary>查看巡检详情</summary>
