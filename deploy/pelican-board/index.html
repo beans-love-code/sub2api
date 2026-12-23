@@ -92,7 +92,7 @@
             <p class="candy-time"><span id="candy-time-label">最近巡检</span> <time id="candy-time"></time></p>
           </section>
 
-          <p class="board-note">SVG 样例供人工参考；瓷砖测试按答案判定。历史记录对应每次巡检实际经过的分组。</p>
+          <p class="board-note">SVG 样例供人工参考；瓷砖测试按答案判定。缓存率按缓存读取 Token ÷ 输入 Token 计算；上游未返回缓存用量时显示“—”。历史记录对应每次巡检实际经过的分组。</p>
 
           <details id="run-details" class="run-details" hidden>
             <summary>查看巡检详情</summary>
@@ -151,7 +151,7 @@
         </div>
         <figcaption class="sample-caption">
           <div><span data-part="label">最新可用样例</span><time data-part="time"></time></div>
-          <div class="sample-metrics"><span data-part="elapsed"></span><span data-part="tokens"></span></div>
+          <div class="sample-metrics"><span data-part="elapsed"></span><span data-part="tokens"></span><span data-part="cache"></span></div>
         </figcaption>
       </figure>
       <div class="sample-history">

@@ -167,6 +167,13 @@
     return Number.isFinite(value) && value >= 0 ? `${number.format(value)} ${suffix}` : `— ${suffix}`;
   }
 
+  function cacheRate(result) {
+    const input = result?.input_tokens;
+    const cached = result?.cached_tokens;
+    if (!Number.isFinite(input) || input <= 0 || !Number.isFinite(cached) || cached < 0) return '缓存率 —';
+    return `缓存率 ${new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 }).format(Math.min(1, cached / input))}`;
+  }
+
   function renderGroups() {
     const groups = state.board.targets;
     $('group-count').textContent = `${groups.length} 个`;
@@ -280,7 +287,7 @@
       const result = run.checks?.[id];
       const section = element('div');
       const elapsed = Number.isFinite(result?.elapsed_ms) ? result.elapsed_ms / 1000 : null;
-      section.append(element('h4', '', name), element('small', '', [statusLabel(run, id), metric(elapsed, '秒'), metric(result?.output_tokens, 'tokens')].join(' · ')));
+      section.append(element('h4', '', name), element('small', '', [statusLabel(run, id), metric(elapsed, '秒'), metric(result?.output_tokens, 'tokens'), cacheRate(result)].join(' · ')));
       if (typeof result?.text === 'string' && result.text) {
         const raw = element('pre', '', result.text.length > 32768 ? `${result.text.slice(0, 32768)}\n…（已截断）` : result.text);
         raw.tabIndex = 0;
@@ -328,6 +335,7 @@
     parts.time.hidden = !visualRun;
     parts.elapsed.textContent = visualRun ? `耗时 ${metric(Number.isFinite(visual?.elapsed_ms) ? visual.elapsed_ms / 1000 : null, '秒')}` : '';
     parts.tokens.textContent = visualRun ? `输出 ${metric(visual?.output_tokens, 'Token')}` : '';
+    parts.cache.textContent = visualRun ? cacheRate(visual) : '';
 
     const focused = parts.thumbs.contains(document.activeElement) && document.activeElement.dataset.run;
     parts['thumb-empty'].hidden = thumbnails.length > 0;
@@ -370,7 +378,7 @@
       ? `模型回答：${result.text}`
       : status === 'error' ? '本次检测任务执行失败' : status === 'running' ? '正在检测' : '暂无可显示的答案';
     $('candy-metrics').textContent = run
-      ? `输出 ${metric(result?.output_tokens, 'Token')} · 耗时 ${metric(Number.isFinite(result?.elapsed_ms) ? result.elapsed_ms / 1000 : null, '秒')}`
+      ? `输出 ${metric(result?.output_tokens, 'Token')} · ${cacheRate(result)} · 耗时 ${metric(Number.isFinite(result?.elapsed_ms) ? result.elapsed_ms / 1000 : null, '秒')}`
       : '';
     $('candy-time-label').textContent = picked ? '所选巡检' : '最近巡检';
     formatTime($('candy-time'), attemptTime(run), fullTime);

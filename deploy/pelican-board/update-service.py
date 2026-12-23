@@ -20,11 +20,73 @@ REPLACEMENT = '''CANDY_PROMPT = (
     "请只回答整数，不要解释。不要运行代码或搜索，也不必证明最优。"
 )
 CHECKS = {"pelican": PROMPT, "candy": CANDY_PROMPT}
-VISUAL_CHECKS = ("pelican",)
+VISUAL_CHECKS = ("pelican",)'''
 
-STATUSES = ("reference", "pass", "fail", "error", "pending")
-INTERVAL_MINUTES = 30
-INTERVAL_SECONDS = INTERVAL_MINUTES * 60'''
+CHECK_RESULT_REPLACEMENT = '''def check_result(status="pending", elapsed_ms=None, output_tokens=None, text="", input_tokens=None, cached_tokens=None):
+    return {"status": status, "elapsed_ms": elapsed_ms, "output_tokens": output_tokens,
+            "input_tokens": input_tokens, "cached_tokens": cached_tokens, "text": text}'''
+
+USAGE_REPLACEMENT = '''def valid_usage_count(value):
+    return value if type(value) is int and 0 <= value <= 2**31 - 1 else None
+
+
+def usage_metrics(protocol, document):
+    if protocol == "responses":
+        response = object_value(document.get("response")) or document
+        usage = object_value(response.get("usage"))
+        output = usage.get("output_tokens")
+        input_tokens = usage.get("input_tokens")
+        cached = object_value(usage.get("input_tokens_details")).get("cached_tokens")
+    elif protocol == "messages":
+        usage = object_value(document.get("usage")) or object_value(object_value(document.get("message")).get("usage"))
+        output = usage.get("output_tokens")
+        uncached = usage.get("input_tokens")
+        cached = usage.get("cache_read_input_tokens")
+        created = usage.get("cache_creation_input_tokens")
+        input_tokens = sum(value if type(value) is int and value >= 0 else 0 for value in (uncached, cached, created))
+        cached = valid_usage_count(cached)
+    elif protocol == "gemini":
+        usage = object_value(document.get("usageMetadata"))
+        output = usage.get("candidatesTokenCount")
+        input_tokens = usage.get("promptTokenCount")
+        cached = usage.get("cachedContentTokenCount")
+    else:
+        usage = object_value(document.get("usage"))
+        output = usage.get("completion_tokens")
+        input_tokens = usage.get("prompt_tokens")
+        cached = object_value(usage.get("prompt_tokens_details")).get("cached_tokens")
+    return valid_usage_count(output), valid_usage_count(input_tokens), valid_usage_count(cached)
+
+
+def read_result(response, protocol):
+    generation = Generation()
+    usage = (None, None, None)
+    kind = (response.getheader("Content-Type") or "").split(";", 1)[0].strip().lower()
+    if kind == "text/event-stream":
+        def stream():
+            for event, raw in sse_events(response):
+                if raw.strip() == b"[DONE]":
+                    return
+                yield event, json_from_gateway(raw)
+
+        documents = stream()
+        streaming = True
+    elif kind == "application/json":
+        payload = read_json(response)
+        documents = (("", value) for value in (payload if protocol == "gemini" and isinstance(payload, list) else [payload]))
+        streaming = False
+    else:
+        raise ApiError(502, "模型返回的结果无法读取。")
+    for event, value in documents:
+        document = object_value(value)
+        generation.consume(protocol, event, document, streaming=streaming)
+        observed = usage_metrics(protocol, document)
+        if any(item is not None for item in observed):
+            usage = tuple(new if new is not None else old for old, new in zip(usage, observed))
+    if not generation.terminal:
+        raise ApiError(502, "模型响应提前结束。")
+    output = "".join(generation.parts).strip()
+    return output, *usage'''
 
 
 def public_state():
@@ -64,8 +126,8 @@ def atomic_write(path, payload, mode):
 
 
 def restart_and_check():
-    subprocess.run(["systemctl", "restart", SERVICE], check=True, timeout=20)
-    deadline = time.monotonic() + 20
+    subprocess.run(["systemctl", "restart", SERVICE], check=True, timeout=60)
+    deadline = time.monotonic() + 60
     last_error = None
     while time.monotonic() < deadline:
         try:
@@ -81,20 +143,60 @@ def restart_and_check():
     raise RuntimeError(f"服务健康检查失败: {last_error}")
 
 
+def transform_source(original):
+    text = original.decode("utf-8")
+    start = text.index("CREATIVE_PROMPT = (")
+    end = text.index("\nSTATUSES =", start)
+    updated = text[:start] + REPLACEMENT + text[end:]
+    old_interval = "INTERVAL_MINUTES = 10"
+    if updated.count(old_interval) != 1:
+        raise RuntimeError("没有找到唯一的旧巡检周期")
+    updated = updated.replace(old_interval, "INTERVAL_MINUTES = 30")
+    old_score = 'score = "pass" if output == "21" else "fail"'
+    if updated.count(old_score) != 1:
+        raise RuntimeError("没有找到唯一的旧答案判分代码，退出且不修改文件")
+    updated = updated.replace(old_score, 'score = "pass" if output == "20" else "fail"')
+
+    start = updated.index("def check_result(")
+    end = updated.index("\n\ndef usage_tokens(", start)
+    updated = updated[:start] + CHECK_RESULT_REPLACEMENT + updated[end:]
+    start = updated.index("def usage_tokens(")
+    end = updated.index("\n\ndef request_for(", start)
+    updated = updated[:start] + USAGE_REPLACEMENT + updated[end:]
+
+    old_read = "output, tokens = read_result(response, PLATFORMS[target.platform])"
+    if updated.count(old_read) != 1:
+        raise RuntimeError("无法定位结果读取位置")
+    updated = updated.replace(old_read, "output, tokens, input_tokens, cached_tokens = read_result(response, PLATFORMS[target.platform])")
+    old_return = "return check_result(score, elapsed, tokens, output)"
+    if updated.count(old_return) != 1:
+        raise RuntimeError("无法定位成功结果构造位置")
+    updated = updated.replace(old_return, "return check_result(score, elapsed, tokens, output, input_tokens, cached_tokens)")
+    old_load = "checks[check] = check_result(status, elapsed, tokens, output)"
+    if updated.count(old_load) != 1:
+        raise RuntimeError("无法定位历史记录加载位置")
+    updated = updated.replace(old_load, '''input_tokens = result.get("input_tokens")
+            cached_tokens = result.get("cached_tokens")
+            if any(value is not None and (type(value) is not int or value < 0) for value in (input_tokens, cached_tokens)):
+                raise ValueError("invalid token usage")
+            checks[check] = check_result(status, elapsed, tokens, output, input_tokens, cached_tokens)''')
+    compile(updated, str(SOURCE), "exec")
+    for required in ("MAX_STATE_BYTES =", "HISTORY_LIMIT =", "STATUSES =", "CANDY_SECONDS =", "INTERVAL_SECONDS = INTERVAL_MINUTES * 60"):
+        if required not in updated:
+            raise RuntimeError(f"更新后缺少服务定义: {required}")
+    if updated.count('score = "pass" if output == "20" else "fail"') != 1:
+        raise RuntimeError("更新后的瓷砖答案判定没有正确落位")
+    if 'INTERVAL_MINUTES = 30' not in updated:
+        raise RuntimeError("更新后的巡检周期不是 30 分钟")
+    return updated.encode("utf-8")
+
+
 def main():
     if os.geteuid() != 0:
         raise SystemExit("请以 root 运行")
     require_idle()
     original = SOURCE.read_bytes()
-    text = original.decode("utf-8")
-    start = text.index("CREATIVE_PROMPT = (")
-    end = text.index("\nCANDY_SECONDS =", start)
-    updated = text[:start] + REPLACEMENT + text[end:]
-    old_score = 'score = "pass" if output == "21" else "fail"'
-    if updated.count(old_score) != 1:
-        raise RuntimeError("没有找到唯一的旧答案判分代码，退出且不修改文件")
-    updated = updated.replace(old_score, 'score = "pass" if output == "20" else "fail"')
-    compile(updated, str(SOURCE), "exec")
+    updated = transform_source(original)
 
     backup = SOURCE.with_name("board.py.before-tiles-30min")
     if backup.exists() and backup.read_bytes() != original:
@@ -102,7 +204,7 @@ def main():
     if not backup.exists():
         backup.write_bytes(original)
         os.chmod(backup, stat.S_IMODE(SOURCE.stat().st_mode))
-    atomic_write(SOURCE, updated.encode("utf-8"), stat.S_IMODE(SOURCE.stat().st_mode))
+    atomic_write(SOURCE, updated, stat.S_IMODE(SOURCE.stat().st_mode))
     try:
         data = restart_and_check()
     except Exception:
