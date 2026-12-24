@@ -27,7 +27,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
-	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
+	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) &&
+		!shouldForceOpenAIResponsesForComputerUse(account, gjson.GetBytes(body, "model").String(), body) {
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	}
 	if account.IsOpenAI() {
@@ -243,7 +244,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(routingModel) {
 		return nil, writeOpenCodeUnsupportedModelError(c, false, routingModel)
 	}
-	switch s.resolveUpstreamProtocolFor(ctx, account, APIProtocolResponses, routingModel) {
+	upstreamProtocol := s.resolveUpstreamProtocolFor(ctx, account, APIProtocolResponses, routingModel)
+	if shouldForceOpenAIResponsesForComputerUse(account, reqModel, body) {
+		upstreamProtocol = APIProtocolResponses
+	}
+	switch upstreamProtocol {
 	case APIProtocolAnthropic:
 		// Responses 客户端 × Anthropic 上游：转成 Anthropic 请求走原生端点。不能落到
 		// raw-CC 分支——其 URL 构造会把 anthropic base 当 CC base 用。
@@ -1527,6 +1532,37 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		stampOpenAIResponsesUpstreamEndpoint(c, forwardResult)
 		return forwardResult, nil
 	}
+}
+
+// shouldForceOpenAIResponsesForComputerUse keeps GPT-6.1 Terra's native
+// computer tool on the Responses endpoint for official OpenAI API-key accounts.
+// The model's computer tool is Responses-only; a stale negative account probe
+// must not downgrade this request to Chat Completions. Custom relays and an
+// explicit force_chat_completions setting keep their configured route.
+func shouldForceOpenAIResponsesForComputerUse(account *Account, requestedModel string, body []byte) bool {
+	if account == nil || !account.IsOpenAIApiKey() {
+		return false
+	}
+	baseURL := strings.TrimSpace(account.GetOpenAIBaseURL())
+	if baseURL != "" && !isOfficialOpenAIModelsBaseURL(baseURL) {
+		return false
+	}
+	if account.Extra != nil {
+		if mode, ok := account.Extra[openai_compat.ExtraKeyResponsesMode].(string); ok &&
+			openai_compat.NormalizeResponsesSupportMode(mode) == openai_compat.ResponsesSupportModeForceChatCompletions {
+			return false
+		}
+	}
+	model := normalizeOpenAIModelForUpstream(account, account.GetMappedModel(requestedModel))
+	if !openai.IsGPT61TerraModelSpelling(model) {
+		return false
+	}
+	for _, tool := range gjson.GetBytes(body, "tools").Array() {
+		if strings.TrimSpace(tool.Get("type").String()) == "computer" {
+			return true
+		}
+	}
+	return false
 }
 
 func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {

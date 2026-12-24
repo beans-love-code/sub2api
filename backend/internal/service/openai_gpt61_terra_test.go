@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,8 +16,10 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestGPT61TerraIdentityAndEffort(t *testing.T) {
@@ -67,6 +70,82 @@ func TestGPT61TerraIdentityAndEffort(t *testing.T) {
 	converted, err := apicompat.AnthropicToResponses(&apicompat.AnthropicRequest{Model: "gpt-6.1-terra"})
 	require.NoError(t, err)
 	require.Equal(t, "medium", converted.Reasoning.Effort)
+}
+
+func TestGPT61TerraComputerUsePassesThroughResponses(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"gpt-6.1-terra","input":"Open the settings panel","stream":false,"tools":[{"type":"computer"}]}`)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	response := func(body string) *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+	}
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		response(`{"id":"resp_cua","status":"completed","output":[{"type":"computer_call","call_id":"call_cua","actions":[{"type":"click","button":"left","x":10,"y":20}],"status":"completed"}],"usage":{"input_tokens":10,"output_tokens":3,"total_tokens":13}}`),
+		response(`{"id":"resp_cua_done","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":12,"output_tokens":1,"total_tokens":13}}`),
+	}}
+	account := &Account{
+		ID: 61, Name: "openai-pro-terra", Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+		Extra: map[string]any{
+			"openai_passthrough": true,
+			openai_compat.ExtraKeyResponsesSupported: false, // stale probe must not downgrade Terra computer calls
+		},
+		Concurrency: 1,
+	}
+	svc := openAIClientToolsTestService(upstream)
+
+	result, err := svc.Forward(context.Background(), c, account, body)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotEmpty(t, upstream.requests)
+	require.Equal(t, "/v1/responses", upstream.lastReq.URL.Path)
+	require.Equal(t, "gpt-6.1-terra", gjson.GetBytes(upstream.lastBody, "model").String())
+	require.Equal(t, "computer", gjson.GetBytes(upstream.lastBody, "tools.0.type").String())
+	require.Equal(t, "computer_call", gjson.Get(recorder.Body.String(), "output.0.type").String())
+	require.Equal(t, "call_cua", gjson.Get(recorder.Body.String(), "output.0.call_id").String())
+
+	continuation := []byte(`{"model":"gpt-6.1-terra","previous_response_id":"resp_cua","stream":false,"input":[{"type":"computer_call_output","call_id":"call_cua","output":{"type":"computer_screenshot","file_id":"file_screen"}}]}`)
+	continuationRecorder := httptest.NewRecorder()
+	continuationContext, _ := gin.CreateTestContext(continuationRecorder)
+	continuationContext.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(continuation))
+	result, err = svc.Forward(context.Background(), continuationContext, account, continuation)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, upstream.bodies, 2)
+	require.Equal(t, "computer_call_output", gjson.GetBytes(upstream.bodies[1], "input.0.type").String())
+	require.Equal(t, "resp_cua", gjson.GetBytes(upstream.bodies[1], "previous_response_id").String())
+	require.Equal(t, "done", gjson.Get(continuationRecorder.Body.String(), "output.0.content.0.text").String())
+}
+
+func TestForceOpenAIResponsesForTerraComputerUseOnlyOnOfficialCompatibleRoute(t *testing.T) {
+	computerBody := []byte(`{"model":"public-terra","tools":[{"type":"computer"}]}`)
+	baseAccount := func(baseURL string) *Account {
+		return &Account{
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeAPIKey,
+			Credentials: map[string]any{
+				"api_key": "sk-test", "base_url": baseURL,
+				"model_mapping": map[string]any{"public-terra": "gpt-6.1-terra"},
+			},
+			Extra: map[string]any{openai_compat.ExtraKeyResponsesSupported: false},
+		}
+	}
+
+	require.True(t, shouldForceOpenAIResponsesForComputerUse(baseAccount("https://api.openai.com/v1"), "public-terra", computerBody))
+	require.True(t, shouldForceOpenAIResponsesForComputerUse(baseAccount(""), "public-terra", computerBody))
+	require.False(t, shouldForceOpenAIResponsesForComputerUse(baseAccount("https://relay.example/v1"), "public-terra", computerBody))
+	require.False(t, shouldForceOpenAIResponsesForComputerUse(baseAccount("https://api.openai.com/v1"), "gpt-6.1-terra", []byte(`{"model":"gpt-6.1-terra","tools":[{"type":"function","name":"lookup"}]}`)))
+
+	forcedChat := baseAccount("https://api.openai.com/v1")
+	forcedChat.Extra[openai_compat.ExtraKeyResponsesMode] = string(openai_compat.ResponsesSupportModeForceChatCompletions)
+	require.False(t, shouldForceOpenAIResponsesForComputerUse(forcedChat, "public-terra", computerBody))
 }
 
 func TestGPT61TerraAccountDiscoveryPreservesCatalog(t *testing.T) {

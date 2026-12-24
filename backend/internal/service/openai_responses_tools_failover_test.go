@@ -23,6 +23,7 @@ func TestResponsesSolToolsCapabilityFailover(t *testing.T) {
 		{"custom", `"input":"hello","tools":[{"type":"custom","name":"exec"}]`},
 		{"namespace", `"input":"hello","tools":[{"type":"namespace","name":"shell","tools":[{"type":"function","name":"pwd","parameters":{"type":"object"}}]}]`},
 		{"additional", `"input":[{"type":"additional_tools","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]},{"role":"user","content":"hello"}]`},
+		{"computer", `"input":"hello","tools":[{"type":"computer"}]`},
 		{"native", `"input":"hello","tools":[{"type":"computer_use_preview","display_width":1024,"display_height":768,"environment":"browser"}]`},
 	} {
 		for _, stream := range []bool{false, true} {
@@ -82,26 +83,36 @@ func TestResponsesInvalidReasoningDoesNotFailover(t *testing.T) {
 
 func TestResponsesTerraToolsCapabilityFailover(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	body := "{\"model\":\"public-alias\",\"input\":\"hello\",\"tools\":[{\"type\":\"function\",\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}]}"
-	c, rec := newSolToolsFallbackContext(body)
-	account := forceChatResponsesFallbackAccount()
-	account.Credentials["model_mapping"] = map[string]any{"public-alias": "gpt-6.1-terra"}
-	upstream := &httpUpstreamRecorder{}
-	svc := &OpenAIGatewayService{
-		cfg: rawChatCompletionsTestConfig(), accountRepo: &accountRepoStub{}, httpUpstream: upstream,
+	for _, tc := range []struct {
+		name  string
+		tools string
+	}{
+		{name: "function", tools: `[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`},
+		{name: "computer", tools: `[{"type":"computer"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"model":"public-alias","input":"hello","tools":` + tc.tools + `}`
+			c, rec := newSolToolsFallbackContext(body)
+			account := forceChatResponsesFallbackAccount()
+			account.Credentials["model_mapping"] = map[string]any{"public-alias": "gpt-6.1-terra"}
+			upstream := &httpUpstreamRecorder{}
+			svc := &OpenAIGatewayService{
+				cfg: rawChatCompletionsTestConfig(), accountRepo: &accountRepoStub{}, httpUpstream: upstream,
+			}
+
+			_, err := svc.forwardResponsesViaRawChatCompletions(context.Background(), c, account, []byte(body), time.Now())
+
+			var failover *UpstreamFailoverError
+			require.ErrorAs(t, err, &failover)
+			require.Equal(t, OpenAIResponsesToolsUnsupportedReason, failover.Reason)
+			require.True(t, failover.ShouldRetryNextAccount())
+			require.False(t, failover.ShouldReportAccountScheduleFailure())
+			require.Contains(t, failover.ClientMessage, "gpt-6.1-terra")
+			require.False(t, c.Writer.Written())
+			require.Empty(t, rec.Body.String())
+			require.Empty(t, upstream.requests)
+		})
 	}
-
-	_, err := svc.forwardResponsesViaRawChatCompletions(context.Background(), c, account, []byte(body), time.Now())
-
-	var failover *UpstreamFailoverError
-	require.ErrorAs(t, err, &failover)
-	require.Equal(t, OpenAIResponsesToolsUnsupportedReason, failover.Reason)
-	require.True(t, failover.ShouldRetryNextAccount())
-	require.False(t, failover.ShouldReportAccountScheduleFailure())
-	require.Contains(t, failover.ClientMessage, "gpt-6.1-terra")
-	require.False(t, c.Writer.Written())
-	require.Empty(t, rec.Body.String())
-	require.Empty(t, upstream.requests)
 }
 
 func TestResponsesSolToolsWithoutSelectorStillReturns400(t *testing.T) {
