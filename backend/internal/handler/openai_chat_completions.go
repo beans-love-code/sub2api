@@ -425,6 +425,19 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			})
 		}
 		if err != nil {
+			if result != nil && result.ClientDisconnect {
+				if !c.Writer.Written() {
+					c.Status(statusClientClosedRequest)
+				}
+				reqLog.Info("openai_chat_completions.client_disconnected_usage_drained",
+					zap.Int64("account_id", account.ID),
+					zap.Int("input_tokens", result.Usage.InputTokens),
+					zap.Int("output_tokens", result.Usage.OutputTokens),
+					zap.Error(err),
+				)
+				submitChatUsage(result)
+				return
+			}
 			if result != nil && result.ImageCount > 0 {
 				reqLog.Warn("openai_chat_completions.forward_partial_error_with_image_result",
 					zap.Int64("account_id", account.ID),

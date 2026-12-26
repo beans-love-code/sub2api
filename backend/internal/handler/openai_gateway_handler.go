@@ -1153,6 +1153,22 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			})
 		}
 		if err != nil {
+			if result != nil && result.ClientDisconnect {
+				if !c.Writer.Written() {
+					c.Status(statusClientClosedRequest)
+				}
+				reqLog.Info("openai.client_disconnected_usage_drained",
+					zap.Int64("account_id", account.ID),
+					zap.Int("input_tokens", result.Usage.InputTokens),
+					zap.Int("output_tokens", result.Usage.OutputTokens),
+					zap.Error(err),
+				)
+				// The client is gone, so do not emit a fallback or retry against
+				// another account. The provider may still have billed this attempt;
+				// settle the usage collected while draining it.
+				submitResponsesUsage(result)
+				return
+			}
 			if result != nil && result.ImageCount > 0 {
 				reqLog.Warn("openai.forward_partial_error_with_image_result",
 					zap.Int64("account_id", account.ID),

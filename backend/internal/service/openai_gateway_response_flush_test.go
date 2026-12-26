@@ -581,6 +581,7 @@ func TestOpenAIResponseFlush_ClientDisconnectStillDrainsUsage(t *testing.T) {
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
+	require.True(t, result.clientDisconnected)
 	require.Equal(t, 7, result.usage.InputTokens)
 	require.Equal(t, 5, result.usage.OutputTokens)
 	require.Equal(t, 2, result.usage.CacheReadInputTokens)

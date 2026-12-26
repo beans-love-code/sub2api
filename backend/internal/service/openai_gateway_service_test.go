@@ -283,6 +283,21 @@ func (r *openAIStreamReadThenErrorCloser) Read(p []byte) (int, error) {
 
 func (r *openAIStreamReadThenErrorCloser) Close() error { return nil }
 
+type cancelAtEOFReadCloser struct {
+	reader *strings.Reader
+	cancel context.CancelFunc
+}
+
+func (r *cancelAtEOFReadCloser) Read(p []byte) (int, error) {
+	if r.reader.Len() > 0 {
+		return r.reader.Read(p)
+	}
+	r.cancel()
+	return 0, io.EOF
+}
+
+func (r *cancelAtEOFReadCloser) Close() error { return nil }
+
 type failingGinWriter struct {
 	gin.ResponseWriter
 	failAfter int
@@ -2486,6 +2501,43 @@ func TestOpenAIStreamingClientDisconnectDrainsUpstreamUsage(t *testing.T) {
 	}
 }
 
+func TestOpenAIForwardPreservesUsageWhenClientDisconnectsDuringIncompleteStream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	body := []byte(`{"model":"gpt-5.4","stream":true,"input":"hello"}`)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body)).WithContext(ctx)
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	upstreamBody := "data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_partial\",\"usage\":{\"input_tokens\":7,\"output_tokens\":0,\"input_tokens_details\":{\"cached_tokens\":2}}}}\n\n"
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_client_disconnect_partial"}},
+		Body:       &cancelAtEOFReadCloser{reader: strings.NewReader(upstreamBody), cancel: cancel},
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:          &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}},
+		httpUpstream: upstream,
+	}
+	account := &Account{
+		ID: 1, Name: "openai-oauth", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
+		Credentials: map[string]any{"access_token": "oauth-token", "chatgpt_account_id": "chatgpt-acc"},
+	}
+
+	result, err := svc.Forward(ctx, c, account, body)
+	require.Error(t, err)
+	require.NotNil(t, result, "partial usage must survive the client-disconnect error")
+	require.True(t, result.ClientDisconnect)
+	require.Equal(t, "rid_client_disconnect_partial", result.RequestID)
+	require.Equal(t, 7, result.Usage.InputTokens)
+	require.Equal(t, 2, result.Usage.CacheReadInputTokens)
+	require.Equal(t, 0, result.Usage.OutputTokens)
+	require.Len(t, upstream.requests, 1, "a disconnected client must not cause a replay")
+}
+
 func TestOpenAIStreamingMissingTerminalEventReturnsIncompleteError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{
@@ -2550,6 +2602,32 @@ func TestOpenAIStreamingPassthroughMissingTerminalEventReturnsIncompleteError(t 
 	if err == nil || !strings.Contains(err.Error(), "missing terminal event") {
 		t.Fatalf("expected missing terminal event error, got %v", err)
 	}
+}
+
+func TestOpenAIStreamingPassthroughClientDisconnectAtEOFDoesNotFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+	upstreamBody := "data: " + `{"type":"response.in_progress","response":{"id":"resp_passthrough_partial","usage":{"input_tokens":9,"output_tokens":0,"input_tokens_details":{"cached_tokens":3}}}}` + "\n\n"
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_passthrough_disconnect_eof"}},
+		Body:       &cancelAtEOFReadCloser{reader: strings.NewReader(upstreamBody), cancel: cancel},
+	}
+
+	result, err := svc.handleStreamingResponsePassthrough(context.Background(), resp, c, &Account{ID: 1, Platform: PlatformOpenAI}, time.Now(), "gpt-5.4", "gpt-5.4")
+	_ = resp.Body.Close()
+	require.NoError(t, err, "a downstream disconnect at EOF must not trigger a retry/failover")
+	require.NotNil(t, result)
+	require.True(t, result.clientDisconnected)
+	require.Equal(t, 9, result.usage.InputTokens)
+	require.Equal(t, 3, result.usage.CacheReadInputTokens)
+	require.Equal(t, 0, result.usage.OutputTokens)
 }
 
 func TestOpenAIStreamingPassthroughPostOutputDisconnectQuarantinesSharedProxy(t *testing.T) {

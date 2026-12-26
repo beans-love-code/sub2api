@@ -1392,6 +1392,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// Handle normal response
 		var usage *OpenAIUsage
 		var firstTokenMs *int
+		var streamClientDisconnected bool
 		responseID := ""
 		imageCount := 0
 		searchCount := 0
@@ -1399,6 +1400,46 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if reqStream {
 			streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
 			if err != nil {
+				// A disconnected downstream must not trigger a replay/failover: the
+				// upstream attempt may already have consumed billable tokens. Preserve
+				// whatever usage the drain collected so the handler can settle it.
+				if streamResult != nil && streamResult.clientDisconnected {
+					_ = resp.Body.Close()
+					partialUsage := OpenAIUsage{}
+					if streamResult.usage != nil {
+						partialUsage = *streamResult.usage
+					}
+					partial := &OpenAIForwardResult{
+						RequestID:                     resp.Header.Get("x-request-id"),
+						UpstreamHeaders:               resp.Header,
+						ResponseID:                    strings.TrimSpace(streamResult.responseID),
+						Usage:                         partialUsage,
+						Model:                         originalModel,
+						BillingModel:                  billingModel,
+						UpstreamModel:                 upstreamModel,
+						UpstreamResponseModel:         observedUpstreamResponseModel(c),
+						UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
+						UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
+						ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
+						ReasoningEffort:               reasoningEffort,
+						Stream:                        true,
+						Duration:                      time.Since(startTime),
+						FirstTokenMs:                  streamResult.firstTokenMs,
+						ClientDisconnect:              true,
+					}
+					if streamResult.imageCount > 0 {
+						partial.ImageCount = streamResult.imageCount
+						partial.ImageSize = imageSizeTier
+						partial.ImageInputSize = imageInputSize
+						partial.ImageOutputSizes = streamResult.imageOutputSizes
+						partial.BillingModel = imageBillingModel
+					}
+					if streamResult.searchCount > 0 && account != nil && account.IsGrok() {
+						partial.SearchCount = streamResult.searchCount
+					}
+					stampOpenAIResponsesUpstreamEndpoint(c, partial)
+					return partial, err
+				}
 				// #8933: the upstream stream was reset after the connection was
 				// established but before any byte reached the client. Replay once on
 				// the same account; the reset is a transport incident, not an account
@@ -1458,6 +1499,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			imageCount = streamResult.imageCount
 			imageOutputSizes = streamResult.imageOutputSizes
 			searchCount = streamResult.searchCount
+			streamClientDisconnected = streamResult.clientDisconnected
 		} else {
 			nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
 			if err != nil {
@@ -1515,6 +1557,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			OpenAIWSMode:                  false,
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
+			ClientDisconnect:              streamClientDisconnected,
 		}
 		if imageCount > 0 {
 			forwardResult.ImageCount = imageCount

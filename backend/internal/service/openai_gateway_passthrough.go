@@ -364,6 +364,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	auditAttemptNumber := 0
 	var usage *OpenAIUsage
 	var firstTokenMs *int
+	var streamClientDisconnected bool
 	responseID := ""
 	upstreamPassthroughModel := ""
 	imageCount := 0
@@ -460,6 +461,39 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if reqStream {
 			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, actualModel)
 			if handleErr != nil {
+				if result != nil && result.clientDisconnected {
+					_ = resp.Body.Close()
+					partialUsage := OpenAIUsage{}
+					if result.usage != nil {
+						partialUsage = *result.usage
+					}
+					partial := &OpenAIForwardResult{
+						RequestID:                     resp.Header.Get("x-request-id"),
+						UpstreamHeaders:               resp.Header,
+						ResponseID:                    strings.TrimSpace(result.responseID),
+						Usage:                         partialUsage,
+						Model:                         reqModel,
+						UpstreamModel:                 upstreamPassthroughModel,
+						UpstreamResponseModel:         observedUpstreamResponseModel(c),
+						UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
+						UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
+						ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, extractOpenAIServiceTierFromBody(body)),
+						ReasoningEffort:               reasoningEffort,
+						Stream:                        true,
+						Duration:                      time.Since(startTime),
+						FirstTokenMs:                  result.firstTokenMs,
+						ClientDisconnect:              true,
+					}
+					if result.imageCount > 0 {
+						partial.ImageCount = result.imageCount
+						partial.ImageSize = imageSizeTier
+						partial.ImageInputSize = imageInputSize
+						partial.ImageOutputSizes = result.imageOutputSizes
+						partial.BillingModel = imageBillingModel
+					}
+					stampOpenAIResponsesUpstreamEndpoint(c, partial)
+					return partial, handleErr
+				}
 				if retryBody, _, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
@@ -483,6 +517,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			responseID = strings.TrimSpace(result.responseID)
 			imageCount = result.imageCount
 			imageOutputSizes = result.imageOutputSizes
+			streamClientDisconnected = result.clientDisconnected
 		} else {
 			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, actualModel)
 			if handleErr != nil {
@@ -544,6 +579,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		OpenAIWSMode:                  false,
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  firstTokenMs,
+		ClientDisconnect:              streamClientDisconnected,
 	}
 	if imageCount > 0 {
 		forwardResult.ImageCount = imageCount
@@ -1266,11 +1302,12 @@ func collectOpenAIPassthroughTimeoutHeaders(h http.Header) []string {
 }
 
 type openaiStreamingResultPassthrough struct {
-	usage            *OpenAIUsage
-	firstTokenMs     *int
-	responseID       string
-	imageCount       int
-	imageOutputSizes []string
+	usage              *OpenAIUsage
+	firstTokenMs       *int
+	responseID         string
+	imageCount         int
+	imageOutputSizes   []string
+	clientDisconnected bool
 }
 
 type openaiNonStreamingResultPassthrough struct {
@@ -2443,12 +2480,14 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 
 	needModelReplace := strings.TrimSpace(originalModel) != "" && strings.TrimSpace(mappedModel) != "" && strings.TrimSpace(originalModel) != strings.TrimSpace(mappedModel)
 	resultWithUsage := func() *openaiStreamingResultPassthrough {
+		requestDisconnected := c != nil && c.Request != nil && c.Request.Context().Err() != nil
 		return &openaiStreamingResultPassthrough{
-			usage:            usage,
-			firstTokenMs:     firstTokenMs,
-			responseID:       responseID,
-			imageCount:       imageCounter.Count(),
-			imageOutputSizes: imageCounter.Sizes(),
+			usage:              usage,
+			firstTokenMs:       firstTokenMs,
+			responseID:         responseID,
+			imageCount:         imageCounter.Count(),
+			imageOutputSizes:   imageCounter.Sizes(),
+			clientDisconnected: clientDisconnected || requestDisconnected,
 		}
 	}
 
@@ -2688,6 +2727,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		if (sawDone || sawTerminalEvent) && line == "" && (!codexFailureTerminal || !sawBareError) {
 			break
 		}
+	}
+	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+		clientDisconnected = true
 	}
 	ensureResponseFailedTerminal()
 	if err := documentScanner.Err(); err != nil {
